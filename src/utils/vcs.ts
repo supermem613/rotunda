@@ -61,7 +61,8 @@ interface SodaStatusData {
  */
 interface SodaPullOutcome {
   status: string;
-  worktreeUpdated: boolean;
+  worktreeUpdated?: boolean;
+  worktree?: boolean;
 }
 
 // `sd` is installed as an npm bin, so on Windows it resolves to a `sd.cmd`
@@ -208,7 +209,7 @@ export class SodaBackend implements VcsBackend {
 
   async pull(cwd: string): Promise<boolean> {
     const outcomes = await this.sd<SodaPullOutcome[]>(["pull"], cwd);
-    return outcomes.some((outcome) => outcome.worktreeUpdated === true);
+    return outcomes.some((outcome) => outcome.worktreeUpdated === true || outcome.worktree === true);
   }
 
   async publish(cwd: string, paths: string[], message: string): Promise<void> {
