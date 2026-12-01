@@ -2,7 +2,25 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import spawn from "cross-spawn";
 import { loadManifestDocument } from "../core/manifest.js";
-import { gitCommitAndPush, gitPull, isGitRepo } from "./git.js";
+import {
+  checkGitUnapprovedOutgoingPaths,
+  gitCommitAndPush,
+  gitPull,
+  isGitRepo,
+  getGitPublishedPaths,
+  getGitUnapprovedOutgoingPaths,
+  isDirectChildCommit,
+  isPathIgnored,
+  resolveGitPushTarget,
+  type GitOutgoingCheckResult,
+  type GitPushTargetOverride,
+  type VerifiedPushTarget,
+} from "./git.js";
+
+export interface PublishResult {
+  committedPaths: string[];
+  pushed: boolean;
+}
 
 /**
  * Publish is one atomic verb (stage + commit + push), not separate git steps,
@@ -11,7 +29,32 @@ import { gitCommitAndPush, gitPull, isGitRepo } from "./git.js";
 export interface VcsBackend {
   isRepo(cwd: string): Promise<boolean>;
   pull(cwd: string): Promise<boolean>;
-  publish(cwd: string, paths: string[], message: string): Promise<void>;
+  publish(
+    cwd: string,
+    paths: string[],
+    message: string,
+    verifiedTarget?: VerifiedPushTarget,
+  ): Promise<PublishResult>;
+  /** Return the subset of repo-relative paths verified clean in HEAD and pushed to upstream. */
+  getPublishedPaths?(cwd: string, paths: string[]): Promise<Set<string>>;
+  /** Return pending paths whose unpushed outgoing commits contain bytes other than expectedHash. */
+  getUnapprovedOutgoingPaths?(
+    cwd: string,
+    entries: ReadonlyArray<{
+      path: string;
+      expectedHash: string | null;
+      approvedHashes?: ReadonlyArray<string | null>;
+    }>,
+  ): Promise<Set<string>>;
+  /** Check outgoing history and return both unapproved paths and the verified push destination snapshot. */
+  checkUnapprovedOutgoingPaths?(
+    cwd: string,
+    entries: ReadonlyArray<{
+      path: string;
+      expectedHash: string | null;
+      approvedHashes?: ReadonlyArray<string | null>;
+    }>,
+  ): Promise<GitOutgoingCheckResult>;
 }
 
 export interface SodaRunResult {
@@ -42,12 +85,33 @@ interface SodaStatusFile {
   path: string;
   type: string;
   auto: boolean;
+  oldPath?: string;
+  from?: string;
+}
+
+interface SodaSchemaPushEnvelope {
+  commands?: Array<{
+    path?: string[];
+    input?: {
+      flags?: Array<{ name?: string }>;
+    };
+  }>;
+}
+
+interface SodaDiffEntry {
+  kind?: string;
+  action?: string;
+  path?: string;
 }
 
 interface SodaStatusData {
   summary: {
     opened: number;
     ahead: number;
+    head?: string | null;
+    upstream?: string | null;
+    remote?: string | null;
+    remoteBranch?: string | null;
   };
   files: SodaStatusFile[];
 }
@@ -132,9 +196,14 @@ export class GitBackend implements VcsBackend {
     return gitPull(cwd);
   }
 
-  async publish(cwd: string, paths: string[], message: string): Promise<void> {
+  async publish(
+    cwd: string,
+    paths: string[],
+    message: string,
+    verifiedTarget?: VerifiedPushTarget,
+  ): Promise<PublishResult> {
     try {
-      await gitCommitAndPush(cwd, paths, message, true);
+      return await gitCommitAndPush(cwd, paths, message, true, verifiedTarget);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       if (isSodaHookBlock(detail)) {
@@ -146,6 +215,32 @@ export class GitBackend implements VcsBackend {
       }
       throw err;
     }
+  }
+
+  async getPublishedPaths(cwd: string, paths: string[]): Promise<Set<string>> {
+    return getGitPublishedPaths(cwd, paths);
+  }
+
+  async checkUnapprovedOutgoingPaths(
+    cwd: string,
+    entries: ReadonlyArray<{
+      path: string;
+      expectedHash: string | null;
+      approvedHashes?: ReadonlyArray<string | null>;
+    }>,
+  ): Promise<GitOutgoingCheckResult> {
+    return checkGitUnapprovedOutgoingPaths(cwd, entries);
+  }
+
+  async getUnapprovedOutgoingPaths(
+    cwd: string,
+    entries: ReadonlyArray<{
+      path: string;
+      expectedHash: string | null;
+      approvedHashes?: ReadonlyArray<string | null>;
+    }>,
+  ): Promise<Set<string>> {
+    return getGitUnapprovedOutgoingPaths(cwd, entries);
   }
 }
 
@@ -191,8 +286,43 @@ export function batchPathsForArgvBudget(
   return batches;
 }
 
+function normalizeRepoPath(path: string): string {
+  return path.replace(/\\/g, "/");
+}
+
+function repoPathKey(path: string, platform: NodeJS.Platform): string {
+  const normalized = normalizeRepoPath(path);
+  return platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function collectOpenedKeys(
+  files: readonly SodaStatusFile[],
+  platform: NodeJS.Platform,
+): Set<string> {
+  const keys = new Set<string>();
+  for (const file of files) {
+    keys.add(repoPathKey(file.path, platform));
+    if (file.oldPath) {
+      keys.add(repoPathKey(file.oldPath, platform));
+    }
+    if (file.from) {
+      keys.add(repoPathKey(file.from, platform));
+    }
+  }
+  return keys;
+}
+
+function isSodaNoWorktreeChangesError(message: string): boolean {
+  return /no worktree changes/i.test(message);
+}
+
 export class SodaBackend implements VcsBackend {
-  constructor(private readonly run: SodaRunner = defaultSodaRunner) {}
+  private pushLeaseSupport: Promise<boolean> | null = null;
+
+  constructor(
+    private readonly run: SodaRunner = defaultSodaRunner,
+    private readonly platform: NodeJS.Platform = process.platform,
+  ) {}
 
   private async sd<T>(args: string[], cwd: string): Promise<T> {
     const { stdout } = await this.run(args, cwd);
@@ -201,6 +331,27 @@ export class SodaBackend implements VcsBackend {
       throw new Error(`sd ${args[0]} failed: ${envelope.error ?? "unknown error"}`);
     }
     return envelope.data as T;
+  }
+
+  private async hasHiddenWorktreeChange(cwd: string, relPath: string): Promise<boolean> {
+    try {
+      const { stdout } = await this.run(["diff", relPath], cwd);
+      const envelope = JSON.parse(stdout) as SodaEnvelope<SodaDiffEntry[]>;
+      if (!envelope.ok) {
+        const message = envelope.error ?? "unknown error";
+        if (isSodaNoWorktreeChangesError(message)) {
+          return false;
+        }
+        throw new Error(`sd diff failed: ${message}`);
+      }
+      return Array.isArray(envelope.data) && envelope.data.some((entry) => entry.kind === "file");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (isSodaNoWorktreeChangesError(message)) {
+        return false;
+      }
+      throw err;
+    }
   }
 
   async isRepo(cwd: string): Promise<boolean> {
@@ -212,7 +363,223 @@ export class SodaBackend implements VcsBackend {
     return outcomes.some((outcome) => outcome.worktreeUpdated === true || outcome.worktree === true);
   }
 
-  async publish(cwd: string, paths: string[], message: string): Promise<void> {
+  private supportsAtomicPushLease(cwd: string): Promise<boolean> {
+    if (!this.pushLeaseSupport) {
+      const probe = (async () => {
+        let stdout: string;
+        try {
+          ({ stdout } = await this.run(["schema", "push"], cwd));
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new Error(`sd schema push failed while checking push lease support: ${detail}`, {
+            cause: err,
+          });
+        }
+        let parsed: SodaSchemaPushEnvelope;
+        try {
+          parsed = JSON.parse(stdout) as SodaSchemaPushEnvelope;
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new Error(`sd schema push returned invalid JSON: ${detail}`, { cause: err });
+        }
+        const pushCmd = parsed.commands?.find(
+          (cmd) => Array.isArray(cmd.path) && cmd.path.length === 1 && cmd.path[0] === "push",
+        );
+        if (!pushCmd || !Array.isArray(pushCmd.input?.flags)) {
+          throw new Error("sd schema push returned an unrecognized schema without push flags.");
+        }
+        const flagNames = new Set<string>();
+        for (const flag of pushCmd.input.flags) {
+          if (
+            !flag ||
+            typeof flag !== "object" ||
+            typeof flag.name !== "string" ||
+            flag.name.trim().length === 0
+          ) {
+            throw new Error(
+              "sd schema push returned a malformed flag entry without a valid flag name.",
+            );
+          }
+          flagNames.add(flag.name);
+        }
+        return flagNames.has("-e") && flagNames.has("-b");
+      })();
+      this.pushLeaseSupport = probe;
+      void probe.catch(() => {
+        if (this.pushLeaseSupport === probe) {
+          this.pushLeaseSupport = null;
+        }
+      });
+    }
+    return this.pushLeaseSupport;
+  }
+
+  private async buildPushArgs(
+    cwd: string,
+    verifiedTarget?: VerifiedPushTarget,
+  ): Promise<string[]> {
+    if (!verifiedTarget) {
+      return ["push"];
+    }
+    if (!(await this.supportsAtomicPushLease(cwd))) {
+      return ["push"];
+    }
+    return [
+      "push",
+      "-e",
+      verifiedTarget.destinationTipSha ?? "none",
+      "-b",
+      `${verifiedTarget.remote}/${verifiedTarget.branch}`,
+    ];
+  }
+
+  private hasLegacyOpaqueMove(status: SodaStatusData): boolean {
+    return status.files.some((file) => file.action === "move" && !file.oldPath && !file.from);
+  }
+
+  private async findOpenedIntendedPaths(
+    cwd: string,
+    uniquePaths: string[],
+    status: SodaStatusData,
+  ): Promise<string[]> {
+    const opened = collectOpenedKeys(status.files, this.platform);
+    const matched: string[] = [];
+    const unmatched: string[] = [];
+    for (const path of uniquePaths) {
+      if (opened.has(repoPathKey(path, this.platform))) {
+        matched.push(path);
+      } else {
+        unmatched.push(path);
+      }
+    }
+
+    // Legacy sd (< 1.12.0) collapses delete+add renames into one action="move"
+    // entry without oldPath/from; probe unmatched paths via sd diff in that case.
+    if (unmatched.length > 0 && this.hasLegacyOpaqueMove(status)) {
+      for (const candidate of unmatched) {
+        if (await this.hasHiddenWorktreeChange(cwd, candidate)) {
+          matched.push(candidate);
+        }
+      }
+    }
+
+    return matched;
+  }
+
+  private async findAssignableIntendedPaths(
+    cwd: string,
+    uniquePaths: string[],
+    status: SodaStatusData,
+  ): Promise<{ assignPaths: string[]; committedPaths: string[] }> {
+    const directOpenedKeys = new Set(
+      status.files.map((file) => repoPathKey(file.path, this.platform)),
+    );
+    const moveSourceToDest = new Map<string, string>();
+    const moveDestToSource = new Map<string, string>();
+    const moveDestSpelling = new Map<string, string>();
+    const caseOnlyMoves = new Map<string, { source: string; dest: string }>();
+    for (const file of status.files) {
+      if (file.action !== "move") {
+        continue;
+      }
+      const source = file.oldPath ?? file.from;
+      if (source) {
+        const normalizedDest = normalizeRepoPath(file.path);
+        const normalizedSource = normalizeRepoPath(source);
+        const destKey = repoPathKey(normalizedDest, this.platform);
+        const sourceKey = repoPathKey(normalizedSource, this.platform);
+        if (destKey === sourceKey && normalizedSource !== normalizedDest) {
+          caseOnlyMoves.set(destKey, { source: normalizedSource, dest: normalizedDest });
+        } else {
+          moveSourceToDest.set(sourceKey, normalizedDest);
+          moveDestToSource.set(destKey, normalizedSource);
+          moveDestSpelling.set(destKey, normalizedDest);
+        }
+      }
+    }
+    const uniqueExact = new Set(uniquePaths);
+    const uniqueKeys = new Set(uniquePaths.map((p) => repoPathKey(p, this.platform)));
+
+    const assignPaths: string[] = [];
+    const committedPaths: string[] = [];
+    const unmatched: string[] = [];
+
+    for (const path of uniquePaths) {
+      const key = repoPathKey(path, this.platform);
+      const caseOnlyMove = caseOnlyMoves.get(key);
+      if (caseOnlyMove) {
+        if (path === caseOnlyMove.source) {
+          if (uniqueExact.has(caseOnlyMove.dest)) {
+            committedPaths.push(path);
+            continue;
+          }
+          throw new Error(
+            `sd status paired deleted intended file ${path} with unrelated move destination ${caseOnlyMove.dest}; ` +
+              `run \`sd status\` in ${cwd} to inspect and commit manually.`,
+          );
+        }
+        if (path === caseOnlyMove.dest) {
+          if (uniqueExact.has(caseOnlyMove.source)) {
+            assignPaths.push(caseOnlyMove.dest);
+            committedPaths.push(path);
+            continue;
+          }
+          throw new Error(
+            `sd status paired move destination ${path} with unrelated deleted source ${caseOnlyMove.source}; ` +
+              `run \`sd status\` in ${cwd} to inspect and commit manually.`,
+          );
+        }
+        throw new Error(
+          `sd status reported case-only move ${caseOnlyMove.source} -> ${caseOnlyMove.dest} which does not match intended spelling ${path}; ` +
+            `run \`sd status\` in ${cwd} to inspect and commit manually.`,
+        );
+      }
+      if (directOpenedKeys.has(key)) {
+        const pairedSource = moveDestToSource.get(key);
+        if (pairedSource && !uniqueKeys.has(repoPathKey(pairedSource, this.platform))) {
+          throw new Error(
+            `sd status paired move destination ${path} with unrelated deleted source ${pairedSource}; ` +
+              `run \`sd status\` in ${cwd} to inspect and commit manually.`,
+          );
+        }
+        assignPaths.push(moveDestSpelling.get(key) ?? path);
+        committedPaths.push(path);
+        continue;
+      }
+      const pairedDest = moveSourceToDest.get(key);
+      if (pairedDest) {
+        if (uniqueKeys.has(repoPathKey(pairedDest, this.platform))) {
+          // sd >= 1.12.0 co-assigns oldPath when the move destination is assigned;
+          // passing oldPath directly to sd assign fails with "file is not opened".
+          committedPaths.push(path);
+          continue;
+        }
+        throw new Error(
+          `sd status paired deleted intended file ${path} with unrelated move destination ${pairedDest}; ` +
+            `run \`sd status\` in ${cwd} to inspect and commit manually.`,
+        );
+      }
+      unmatched.push(path);
+    }
+
+    if (unmatched.length > 0 && this.hasLegacyOpaqueMove(status)) {
+      for (const candidate of unmatched) {
+        if (await this.hasHiddenWorktreeChange(cwd, candidate)) {
+          assignPaths.push(candidate);
+          committedPaths.push(candidate);
+        }
+      }
+    }
+
+    return { assignPaths, committedPaths };
+  }
+
+  async publish(
+    cwd: string,
+    paths: string[],
+    message: string,
+    verifiedTarget?: VerifiedPushTarget,
+  ): Promise<PublishResult> {
     const changelist = "rotunda";
     const status = await this.sd<SodaStatusData>(["status"], cwd);
 
@@ -223,28 +590,199 @@ export class SodaBackend implements VcsBackend {
     // intersection of rotunda's paths and the files soda actually opened.
     // Scoping to rotunda's own paths instead of a blanket wildcard keeps any
     // unrelated user edits in the worktree out of rotunda's submit.
-    const opened = new Set(status.files.map((file) => file.path));
-    const relPaths = paths.map((path) => path.replace(/\\/g, "/")).filter((path) => opened.has(path));
+    // Match case-insensitively on win32 for compatibility with sd < 1.12.0.
+    const uniquePaths = [...new Set(paths.map(normalizeRepoPath))];
+    const { assignPaths, committedPaths } = await this.findAssignableIntendedPaths(
+      cwd,
+      uniquePaths,
+      status,
+    );
 
-    if (relPaths.length === 0) {
-      // Nothing rotunda changed is open for edit. Push any commits already
-      // staged ahead of the remote, otherwise there is nothing to publish.
-      if (status.summary.ahead > 0) {
-        await this.sd(["push"], cwd);
+    if (assignPaths.length === 0) {
+      // Nothing rotunda changed is open for edit. Push when HEAD differs from
+      // the verified live remote tip (avoiding stale local ahead counts), or
+      // fall back to sd status ahead when no verifiedTarget was supplied.
+      const currentHead = status.summary.head ?? verifiedTarget?.verifiedHeadSha ?? null;
+      const needsPush = verifiedTarget
+        ? verifiedTarget.destinationTipSha === null ||
+          (currentHead !== null && verifiedTarget.destinationTipSha !== currentHead)
+        : status.summary.ahead > 0;
+      const pushArgs = needsPush ? await this.buildPushArgs(cwd, verifiedTarget) : null;
+      await this.assertVerifiedTargetUnchanged(cwd, verifiedTarget, {
+        expectedHeadSha: verifiedTarget?.verifiedHeadSha ?? undefined,
+      });
+      if (pushArgs) {
+        await this.sd(pushArgs, cwd);
+        return { committedPaths: [], pushed: true };
       }
-      return;
+      return { committedPaths: [], pushed: false };
     }
 
+    const pushArgs = await this.buildPushArgs(cwd, verifiedTarget);
+    await this.assertVerifiedTargetUnchanged(cwd, verifiedTarget, {
+      expectedHeadSha: verifiedTarget?.verifiedHeadSha ?? undefined,
+    });
     await this.sd(["change", changelist], cwd);
     // Windows CreateProcess / cmd.exe kill a single oversized assign spawn
     // with "The command line is too long." Batch under the measured budget
     // so large skill-tree syncs still land in one changelist submit.
     const assignPrefix = ["assign", "-c", changelist] as const;
-    for (const batch of batchPathsForArgvBudget(assignPrefix, relPaths)) {
+    for (const batch of batchPathsForArgvBudget(assignPrefix, assignPaths)) {
       await this.sd([...assignPrefix, ...batch], cwd);
     }
     await this.sd(["submit", "-c", changelist, "-d", message], cwd);
-    await this.sd(["push"], cwd);
+
+    // Verify no intended paths stayed opened in the worktree before pushing,
+    // including any deleted source hidden behind an unrelated action="move".
+    // Unrelated user edits stay untouched because only uniquePaths are checked.
+    const afterSubmit = await this.sd<SodaStatusData>(["status"], cwd);
+    const leftoverPaths = await this.findOpenedIntendedPaths(cwd, uniquePaths, afterSubmit);
+    if (leftoverPaths.length > 0) {
+      const preview = leftoverPaths.slice(0, 5).join(", ");
+      const extra = leftoverPaths.length > 5 ? ` (+${leftoverPaths.length - 5} more)` : "";
+      throw new Error(
+        `sd submit left ${leftoverPaths.length} intended file(s) uncommitted: ${preview}${extra}. ` +
+          `Run \`sd status\` in ${cwd} to inspect and finish committing before pushing.`,
+      );
+    }
+
+    // Verify that sd submit landed directly on the verified HEAD (no concurrent
+    // commit snuck in during change/assign) and pin that submitted commit as the
+    // expected stream tip for the final pre-push check.
+    let expectedPostSubmitHead: string | undefined;
+    if (verifiedTarget?.verifiedHeadSha) {
+      const submittedHead = afterSubmit.summary.head?.trim() ?? "";
+      if (!submittedHead || !(await isDirectChildCommit(cwd, submittedHead, verifiedTarget.verifiedHeadSha))) {
+        throw new Error(
+          "Local HEAD changed since history verification; retry to recheck outgoing commits.",
+        );
+      }
+      expectedPostSubmitHead = submittedHead;
+    }
+
+    // Re-verify Soda's stream binding, stream tip, and live remote tip, then
+    // enforce the caller-verified tip lease (-e) and binding (-b) atomically in sd push.
+    await this.assertVerifiedTargetUnchanged(cwd, verifiedTarget, {
+      expectedHeadSha: expectedPostSubmitHead,
+    });
+    await this.sd(pushArgs, cwd);
+    return { committedPaths, pushed: true };
+  }
+
+  private extractPushBinding(summary: SodaStatusData["summary"]): GitPushTargetOverride | null {
+    const remote = summary.remote?.trim();
+    const branch = summary.remoteBranch?.trim();
+    if (!remote || !branch) {
+      return null;
+    }
+    return { remote, branch };
+  }
+
+  async getPublishedPaths(cwd: string, paths: string[]): Promise<Set<string>> {
+    const published = new Set<string>();
+    if (paths.length === 0) {
+      return published;
+    }
+    const status = await this.sd<SodaStatusData>(["status"], cwd);
+    const binding = this.extractPushBinding(status.summary);
+    if (!binding) {
+      return published;
+    }
+    const normalizedPaths = paths.map((p) => p.replace(/\\/g, "/"));
+    const opened = await this.findOpenedIntendedPaths(cwd, normalizedPaths, status);
+    const openedKeys = new Set(opened.map((p) => repoPathKey(p, this.platform)));
+    const cleanCandidates: string[] = [];
+    for (const p of paths) {
+      const norm = normalizeRepoPath(p);
+      if (!openedKeys.has(repoPathKey(norm, this.platform)) && !(await isPathIgnored(norm, cwd))) {
+        cleanCandidates.push(p);
+      }
+    }
+    if (cleanCandidates.length === 0) {
+      return published;
+    }
+    // Verify against the live tip of Soda's bound remote/branch so stale local
+    // ahead counts or divergent Git upstreams cannot falsely confirm publication.
+    return getGitPublishedPaths(cwd, cleanCandidates, binding);
+  }
+
+  private async assertVerifiedTargetUnchanged(
+    cwd: string,
+    verifiedTarget?: VerifiedPushTarget,
+    options?: { expectedHeadSha?: string },
+  ): Promise<void> {
+    if (!verifiedTarget) {
+      return;
+    }
+    const freshStatus = await this.sd<SodaStatusData>(["status", "-s"], cwd);
+    const binding = this.extractPushBinding(freshStatus.summary);
+    if (
+      !binding ||
+      binding.remote !== verifiedTarget.remote ||
+      binding.branch !== verifiedTarget.branch
+    ) {
+      throw new Error(
+        `Soda stream binding changed since history verification (expected ${verifiedTarget.remote}/${verifiedTarget.branch}); retry to recheck outgoing commits.`,
+      );
+    }
+    if (options?.expectedHeadSha) {
+      const freshHead = freshStatus.summary.head?.trim();
+      if (!freshHead || freshHead !== options.expectedHeadSha) {
+        throw new Error(
+          "Local HEAD changed since history verification; retry to recheck outgoing commits.",
+        );
+      }
+    }
+    const current = await resolveGitPushTarget(cwd, binding);
+    if (!current || current.destinationTipSha !== verifiedTarget.destinationTipSha) {
+      throw new Error(
+        `Push destination ${verifiedTarget.remote}/${verifiedTarget.branch} changed since history verification; retry to recheck outgoing commits.`,
+      );
+    }
+    if (options?.expectedHeadSha && current.verifiedHeadSha !== options.expectedHeadSha) {
+      throw new Error(
+        "Local HEAD changed since history verification; retry to recheck outgoing commits.",
+      );
+    }
+  }
+
+  async checkUnapprovedOutgoingPaths(
+    cwd: string,
+    entries: ReadonlyArray<{
+      path: string;
+      expectedHash: string | null;
+      approvedHashes?: ReadonlyArray<string | null>;
+    }>,
+  ): Promise<GitOutgoingCheckResult> {
+    if (entries.length === 0) {
+      return { unapprovedPaths: new Set<string>(), verifiedTarget: null };
+    }
+    let binding: GitPushTargetOverride | null;
+    try {
+      const status = await this.sd<SodaStatusData>(["status", "-s"], cwd);
+      binding = this.extractPushBinding(status.summary);
+    } catch {
+      binding = null;
+    }
+    if (!binding) {
+      return {
+        unapprovedPaths: new Set(entries.map((entry) => entry.path)),
+        verifiedTarget: null,
+      };
+    }
+    return checkGitUnapprovedOutgoingPaths(cwd, entries, binding);
+  }
+
+  async getUnapprovedOutgoingPaths(
+    cwd: string,
+    entries: ReadonlyArray<{
+      path: string;
+      expectedHash: string | null;
+      approvedHashes?: ReadonlyArray<string | null>;
+    }>,
+  ): Promise<Set<string>> {
+    const { unapprovedPaths } = await this.checkUnapprovedOutgoingPaths(cwd, entries);
+    return unapprovedPaths;
   }
 }
 

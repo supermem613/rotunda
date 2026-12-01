@@ -1,18 +1,24 @@
 import chalk from "chalk";
 import { loadRepoContext } from "../core/repo-context.js";
 import { loadManifest } from "../core/manifest.js";
-import { loadState, saveState, updateStateFiles, removeFromState } from "../core/state.js";
+import {
+  loadState,
+  updateStateFiles,
+  removeFromState,
+  loadPendingPublish,
+} from "../core/state.js";
 import { computeAllChanges } from "../core/engine.js";
 import { isGitRepo } from "../utils/git.js";
 import { withLock } from "../utils/lock.js";
 import { resolveBackend } from "../utils/vcs.js";
+import { retryPendingPublish, applyAndPublishTransaction } from "./publish-report.js";
 import { loadToken } from "../llm/auth.js";
 import { reviewChanges } from "../llm/review.js";
 import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { createInterface } from "node:readline";
 import { hashContent } from "../utils/hash.js";
-import type { FileChange } from "../core/types.js";
+import type { FileChange, PendingPublishEntry } from "../core/types.js";
 
 async function confirm(prompt: string): Promise<boolean> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -51,6 +57,7 @@ export async function pushCommand(options: { yes?: boolean }): Promise<void> {
     }
 
     const state = await loadState(cwd);
+    const pendingPublish = await loadPendingPublish(cwd);
     const allChanges = await computeAllChanges(manifest, cwd, state);
 
     // Filter to local-side changes (things that should be pushed to repo)
@@ -59,6 +66,16 @@ export async function pushCommand(options: { yes?: boolean }): Promise<void> {
     );
 
     if (pushable.length === 0) {
+      if (
+        await retryPendingPublish(backend, cwd, pendingPublish, {
+          commandLabel: "Push",
+          manifest,
+          failureMessage: "Pending repo changes still did not commit/push. Commit or push manually.",
+          leadingNewline: true,
+        })
+      ) {
+        return;
+      }
       console.log(chalk.green("✓") + " Nothing to push. Local and repo are in sync.");
       return;
     }
@@ -122,74 +139,99 @@ export async function pushCommand(options: { yes?: boolean }): Promise<void> {
       }
     }
 
-    // Apply changes
-    let updatedState = { ...state, files: { ...state.files } };
-    const gitPaths: string[] = [];
-
+    // Build pre-apply intent so pending-publish.json is on disk before any repo write.
+    const now = new Date().toISOString();
+    const plannedEntries: PendingPublishEntry[] = [];
     for (const c of approved) {
       const rootDef = manifest.roots.find((r) => r.repo === c.rootName);
       if (!rootDef) {
         continue;
       }
-
-      const localFile = join(rootDef.local, c.relativePath);
-      const repoFile = join(cwd, rootDef.repo, c.relativePath);
-      const reshapeKey = `${c.rootName}/${c.relativePath}`;
-
+      const repoPath = `${rootDef.repo}/${c.relativePath}`.replace(/\\/g, "/");
       if (c.action === "added" || c.action === "modified") {
-        await mkdir(dirname(repoFile), { recursive: true });
-
-        // Use reshaped content if available, otherwise copy the file.
-        // CRITICAL: state must record the hash of the bytes actually written,
-        // not c.localHash — they differ when reshape rewrote the content.
-        let writtenHash: string;
-        if (reshapedContents.has(reshapeKey)) {
-          const reshaped = reshapedContents.get(reshapeKey)!;
-          await writeFile(repoFile, reshaped, "utf-8");
-          writtenHash = hashContent(reshaped);
-        } else {
-          await copyFile(localFile, repoFile);
-          writtenHash = c.localHash!;
-        }
-        gitPaths.push(join(rootDef.repo, c.relativePath));
-
-        // Update state with the actual content hash
-        const synced = new Map([[c.relativePath, writtenHash]]);
-        updatedState = updateStateFiles(updatedState, rootDef.repo, synced);
-
-        console.log(chalk.green("  ✓") + ` ${c.rootName}/${c.relativePath}`);
+        const reshapeKey = `${c.rootName}/${c.relativePath}`;
+        const writtenHash = reshapedContents.has(reshapeKey)
+          ? hashContent(reshapedContents.get(reshapeKey)!)
+          : c.localHash!;
+        plannedEntries.push({
+          path: repoPath,
+          stateKey: repoPath,
+          expectedHash: writtenHash,
+          fileState: { hash: writtenHash, size: 0, syncedAt: now },
+        });
       } else if (c.action === "deleted") {
-      // Delete from repo
-        try {
-          await rm(repoFile, { recursive: true, force: true });
-          gitPaths.push(join(rootDef.repo, c.relativePath));
-        } catch {
-        // File might already be gone
+        plannedEntries.push({
+          path: repoPath,
+          stateKey: repoPath,
+          expectedHash: null,
+          fileState: null,
+        });
+      }
+    }
+
+    const reshapeCount = reshapedContents.size;
+    await applyAndPublishTransaction(backend, cwd, {
+      commandLabel: "Push",
+      pendingPublish,
+      baseState: state,
+      plannedEntries,
+      manifest,
+      buildCommitMessage: (count) =>
+        reshapeCount > 0
+          ? `rotunda push — ${count} file(s) (${reshapeCount} reshaped)`
+          : `rotunda push — ${count} file(s)`,
+      apply: async () => {
+        let updatedState = { ...state, files: { ...state.files } };
+        const gitPaths: string[] = [];
+
+        for (const c of approved) {
+          const rootDef = manifest.roots.find((r) => r.repo === c.rootName);
+          if (!rootDef) {
+            continue;
+          }
+
+          const localFile = join(rootDef.local, c.relativePath);
+          const repoFile = join(cwd, rootDef.repo, c.relativePath);
+          const reshapeKey = `${c.rootName}/${c.relativePath}`;
+
+          if (c.action === "added" || c.action === "modified") {
+            await mkdir(dirname(repoFile), { recursive: true });
+
+            // Use reshaped content if available, otherwise copy the file.
+            // CRITICAL: state must record the hash of the bytes actually written,
+            // not c.localHash — they differ when reshape rewrote the content.
+            let writtenHash: string;
+            if (reshapedContents.has(reshapeKey)) {
+              const reshaped = reshapedContents.get(reshapeKey)!;
+              await writeFile(repoFile, reshaped, "utf-8");
+              writtenHash = hashContent(reshaped);
+            } else {
+              await copyFile(localFile, repoFile);
+              writtenHash = c.localHash!;
+            }
+            gitPaths.push(join(rootDef.repo, c.relativePath));
+
+            // Update state with the actual content hash
+            const synced = new Map([[c.relativePath, writtenHash]]);
+            updatedState = updateStateFiles(updatedState, rootDef.repo, synced);
+
+            console.log(chalk.green("  ✓") + ` ${c.rootName}/${c.relativePath}`);
+          } else if (c.action === "deleted") {
+            // Delete from repo
+            try {
+              await rm(repoFile, { recursive: true, force: true });
+              gitPaths.push(join(rootDef.repo, c.relativePath));
+            } catch {
+              // File might already be gone
+            }
+            updatedState = removeFromState(updatedState, rootDef.repo, [c.relativePath]);
+            console.log(chalk.red("  ✗") + ` ${c.rootName}/${c.relativePath} ${chalk.dim("(removed from repo)")}`);
+          }
         }
-        updatedState = removeFromState(updatedState, rootDef.repo, [c.relativePath]);
-        console.log(chalk.red("  ✗") + ` ${c.rootName}/${c.relativePath} ${chalk.dim("(removed from repo)")}`);
-      }
-    }
-
-    // Save state
-    await saveState(cwd, updatedState);
-
-    // Git commit
-    if (gitPaths.length > 0) {
-      const reshapeCount = reshapedContents.size;
-      const commitMsg = reshapeCount > 0
-        ? `rotunda push — ${approved.length} file(s) (${reshapeCount} reshaped)`
-        : `rotunda push — ${approved.length} file(s)`;
-      try {
-        await backend.publish(cwd, gitPaths, commitMsg);
-        console.log(chalk.green(`\n  ✓ Committed and pushed: "${commitMsg}"`));
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.log(chalk.yellow("\n  ⚠ Changes applied but git commit failed. Commit manually."));
-        console.log(chalk.dim("    " + msg.split("\n").join("\n    ")));
-      }
-    }
-
-    console.log(chalk.green(`  ✓ Push complete.`));
+        return { newRepoPaths: gitPaths, nextState: updatedState };
+      },
+      failureMessage: "Changes applied but commit/push did not finish. Commit or push manually.",
+      leadingNewline: true,
+    });
   }); // end withLock
 }

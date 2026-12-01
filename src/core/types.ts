@@ -109,6 +109,37 @@ export interface SyncState {
   deferred?: Record<string, DeferredEntry>;
 }
 
+/** One repo path and state delta awaiting a verified publish. */
+export interface PendingPublishEntry {
+  path: string;
+  stateKey: string;
+  /** Expected SHA-256 hash of the repo file on disk, or null when deleted. */
+  expectedHash: string | null;
+  /** Earlier rotunda-approved hashes for this path that may still exist in unpushed commits. */
+  approvedHashes?: Array<string | null>;
+  /** FileState to apply to state.json once publish succeeds, or null to delete. */
+  fileState: FileState | null;
+}
+
+/** One non-publish state.json change (e.g. a pulled file or deferral) carried by a pending transaction. */
+export interface PendingStateDelta {
+  stateKey: string;
+  /** Hash in state.json before this transaction, or null if absent. */
+  baseHash: string | null;
+  /** FileState to apply to state.json once publish succeeds, or null to delete. */
+  fileState: FileState | null;
+  /** DeferredEntry change to apply once publish succeeds, null to delete, or omitted if unchanged. */
+  deferred?: DeferredEntry | null;
+}
+
+/** Transaction delta waiting for a verified publish before advancing state.json. */
+export interface PendingPublish {
+  message: string;
+  entries: PendingPublishEntry[];
+  /** Non-publish state changes from the same transaction (e.g. pulled files in a mixed sync). */
+  stateDelta?: PendingStateDelta[];
+}
+
 /** Result of a doctor check. */
 export type CheckStatus = "pass" | "warn" | "fail";
 

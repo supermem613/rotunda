@@ -18,7 +18,11 @@ import {
   type DiffSide,
   isPathIgnored,
   isGitPullNoOp,
+  getGitPublishedPaths,
+  getGitUnapprovedOutgoingPaths,
+  checkGitUnapprovedOutgoingPaths,
 } from "../../src/utils/git.js";
+import { hashContent } from "../../src/utils/hash.js";
 
 const TMP = join(tmpdir(), "rotunda-git-test");
 
@@ -292,6 +296,582 @@ describe("gitCommitAndPush", () => {
     }).toString().trim();
     assert.equal(repoAutocrlf, "true");
     assert.equal(repoSafecrlf, "true");
+  });
+
+  it("scopes commit to requested paths and leaves unrelated staged files staged", async () => {
+    writeFileSync(join(REPO, "unrelated.txt"), "user staged work\n");
+    execFileSync("git", ["add", "unrelated.txt"], { cwd: REPO });
+    writeFileSync(join(REPO, "managed.txt"), "rotunda work\n");
+
+    const result = await gitCommitAndPush(REPO, ["managed.txt"], "managed commit", false);
+
+    assert.deepEqual(result, { committedPaths: ["managed.txt"], pushed: false });
+    const committed = execFileSync("git", ["show", "--name-only", "--format=", "HEAD"], {
+      cwd: REPO,
+    }).toString().trim().split(/\r?\n/);
+    assert.deepEqual(committed, ["managed.txt"]);
+
+    const stillStaged = execFileSync("git", ["diff", "--cached", "--name-only"], {
+      cwd: REPO,
+    }).toString().trim().split(/\r?\n/);
+    assert.deepEqual(stillStaged, ["unrelated.txt"]);
+  });
+
+  it("does not treat a missing upstream as a push no-op on retry", async () => {
+    writeFileSync(join(REPO, "local-only.txt"), "v1\n");
+
+    await assert.rejects(
+      () => gitCommitAndPush(REPO, ["local-only.txt"], "first try", true),
+    );
+
+    // Retry after local commit already landed: still no remote/upstream, so push must still fail.
+    await assert.rejects(
+      () => gitCommitAndPush(REPO, ["local-only.txt"], "retry", true),
+    );
+  });
+
+  it("commits both paths of a rename without leaving the deleted source staged", async () => {
+    const content = "line 1\nline 2\nline 3\nline 4\nline 5\n";
+    writeFileSync(join(REPO, "old-name.txt"), content);
+    execFileSync("git", ["add", "old-name.txt"], { cwd: REPO });
+    execFileSync("git", ["commit", "-m", "add old-name"], { cwd: REPO });
+
+    rmSync(join(REPO, "old-name.txt"));
+    writeFileSync(join(REPO, "new-name.txt"), content);
+
+    const result = await gitCommitAndPush(REPO, ["old-name.txt", "new-name.txt"], "rename file", false);
+
+    assert.deepEqual(
+      [...result.committedPaths].sort(),
+      ["new-name.txt", "old-name.txt"],
+    );
+    assert.equal(await gitStatus(REPO, ["."]), "");
+    const staged = execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: REPO }).toString().trim();
+    assert.equal(staged, "");
+  });
+
+  it("uses literal pathspecs so bracket filenames like [a].md do not commit an unrelated staged a.md", async () => {
+    writeFileSync(join(REPO, "a.md"), "unrelated v1\n");
+    writeFileSync(join(REPO, "[a].md"), "bracket v1\n");
+    execFileSync("git", ["--literal-pathspecs", "add", "--", "a.md", "[a].md"], { cwd: REPO });
+    execFileSync("git", ["commit", "-m", "add literal fixtures"], { cwd: REPO });
+
+    // User edits and stages unrelated a.md; rotunda edits [a].md.
+    writeFileSync(join(REPO, "a.md"), "unrelated staged v2\n");
+    execFileSync("git", ["add", "--", "a.md"], { cwd: REPO });
+    writeFileSync(join(REPO, "[a].md"), "bracket v2\n");
+
+    const result = await gitCommitAndPush(REPO, ["[a].md"], "update bracket file", false);
+
+    assert.deepEqual(result, { committedPaths: ["[a].md"], pushed: false });
+    const committed = execFileSync("git", ["show", "--name-only", "--format=", "HEAD"], {
+      cwd: REPO,
+    }).toString().trim().split(/\r?\n/);
+    assert.deepEqual(committed, ["[a].md"]);
+
+    const stillStaged = execFileSync("git", ["diff", "--cached", "--name-only"], {
+      cwd: REPO,
+    }).toString().trim().split(/\r?\n/);
+    assert.deepEqual(stillStaged, ["a.md"]);
+  });
+
+  it("getGitPublishedPaths rejects untracked files even when status.showUntrackedFiles is no", async () => {
+    const bare = join(TMP, "published-bare.git");
+    const clone = join(TMP, "published-clone");
+    mkdirSync(bare, { recursive: true });
+    execFileSync("git", ["init", "--bare", "-b", "main", bare]);
+    execFileSync("git", ["init", "-b", "main", clone]);
+    execFileSync("git", ["config", "user.email", "test@rotunda.dev"], { cwd: clone });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: clone });
+    execFileSync("git", ["remote", "add", "origin", bare], { cwd: clone });
+    writeFileSync(join(clone, "tracked.txt"), "v1\n");
+    execFileSync("git", ["add", "tracked.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: clone });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: clone });
+
+    // Disable untracked files in git config, then add an untracked file.
+    execFileSync("git", ["config", "--local", "status.showUntrackedFiles", "no"], { cwd: clone });
+    writeFileSync(join(clone, "untracked.txt"), "never committed\n");
+
+    const published = await getGitPublishedPaths(clone, ["tracked.txt", "untracked.txt"]);
+    assert.equal(published.has("tracked.txt"), true);
+    assert.equal(
+      published.has("untracked.txt"),
+      false,
+      "Untracked file must never be marked published when status.showUntrackedFiles=no",
+    );
+  });
+
+  it("getGitUnapprovedOutgoingPaths catches side-branch commits hidden behind a merge that keeps approved bytes", async () => {
+    const bare = join(TMP, "merge-bare.git");
+    const clone = join(TMP, "merge-clone");
+    mkdirSync(bare, { recursive: true });
+    execFileSync("git", ["init", "--bare", "-b", "main", bare]);
+    execFileSync("git", ["init", "-b", "main", clone]);
+    execFileSync("git", ["config", "user.email", "test@rotunda.dev"], { cwd: clone });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: clone });
+    execFileSync("git", ["remote", "add", "origin", bare], { cwd: clone });
+    writeFileSync(join(clone, "a.txt"), "v1\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: clone });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: clone });
+
+    // Side branch commits unapproved v3-side; main commits approved v2 and merges side keeping v2.
+    execFileSync("git", ["checkout", "-b", "side"], { cwd: clone });
+    writeFileSync(join(clone, "a.txt"), "v3-side\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "side unapproved v3"], { cwd: clone });
+
+    execFileSync("git", ["checkout", "main"], { cwd: clone });
+    writeFileSync(join(clone, "a.txt"), "v2\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "approved v2"], { cwd: clone });
+    execFileSync("git", ["merge", "-s", "ours", "side", "-m", "merge keeping v2"], { cwd: clone });
+
+    const unapproved = await getGitUnapprovedOutgoingPaths(clone, [
+      { path: "a.txt", expectedHash: hashContent("v2\n") },
+    ]);
+    assert.equal(
+      unapproved.has("a.txt"),
+      true,
+      "Side-branch unapproved commit merged with -s ours must be detected in outgoing graph",
+    );
+  });
+
+  it("getGitUnapprovedOutgoingPaths blocks unapproved commits when upstream is not configured", async () => {
+    const bare = join(TMP, "no-upstream-bare.git");
+    const clone = join(TMP, "no-upstream-clone");
+    mkdirSync(bare, { recursive: true });
+    execFileSync("git", ["init", "--bare", "-b", "main", bare]);
+    execFileSync("git", ["init", "-b", "main", clone]);
+    execFileSync("git", ["config", "user.email", "test@rotunda.dev"], { cwd: clone });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: clone });
+    execFileSync("git", ["config", "push.autoSetupRemote", "true"], { cwd: clone });
+    execFileSync("git", ["remote", "add", "origin", bare], { cwd: clone });
+    writeFileSync(join(clone, "a.txt"), "v1\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: clone });
+    execFileSync("git", ["push", "origin", "main"], { cwd: clone });
+
+    // No @{u} upstream is configured, yet push.autoSetupRemote=true would publish local commits.
+    writeFileSync(join(clone, "a.txt"), "v3-unapproved\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "unapproved v3"], { cwd: clone });
+    writeFileSync(join(clone, "a.txt"), "v2\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "restore v2"], { cwd: clone });
+
+    const unapproved = await getGitUnapprovedOutgoingPaths(clone, [
+      { path: "a.txt", expectedHash: hashContent("v2\n") },
+    ]);
+    assert.equal(
+      unapproved.has("a.txt"),
+      true,
+      "Unapproved outgoing commit must be detected even when @{u} is not configured",
+    );
+  });
+
+  it("getGitUnapprovedOutgoingPaths checks the actual push destination across multiple remotes", async () => {
+    const privateBare = join(TMP, "two-remote-private.git");
+    const publicBare = join(TMP, "two-remote-public.git");
+    const clone = join(TMP, "two-remote-clone");
+    mkdirSync(privateBare, { recursive: true });
+    mkdirSync(publicBare, { recursive: true });
+    execFileSync("git", ["init", "--bare", "-b", "main", privateBare]);
+    execFileSync("git", ["init", "--bare", "-b", "main", publicBare]);
+    execFileSync("git", ["init", "-b", "main", clone]);
+    execFileSync("git", ["config", "user.email", "test@rotunda.dev"], { cwd: clone });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: clone });
+    execFileSync("git", ["remote", "add", "private", privateBare], { cwd: clone });
+    execFileSync("git", ["remote", "add", "origin", publicBare], { cwd: clone });
+
+    writeFileSync(join(clone, "a.txt"), "v1\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: clone });
+    execFileSync("git", ["push", "origin", "main"], { cwd: clone });
+    execFileSync("git", ["push", "private", "main"], { cwd: clone });
+
+    // Commit unapproved v3 then restore v2, and push ONLY to the private remote.
+    writeFileSync(join(clone, "a.txt"), "v3-private-only\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "unapproved v3"], { cwd: clone });
+    writeFileSync(join(clone, "a.txt"), "v2\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "restore v2"], { cwd: clone });
+    execFileSync("git", ["push", "private", "main"], { cwd: clone });
+
+    // Case 1: No @{u}, push targets origin (default/pushDefault). Private already has v3,
+    // so HEAD --not --remotes would wrongly skip v3 even though origin does not have it.
+    execFileSync("git", ["config", "remote.pushDefault", "origin"], { cwd: clone });
+    const unapprovedNoUpstream = await getGitUnapprovedOutgoingPaths(clone, [
+      { path: "a.txt", expectedHash: hashContent("v2\n") },
+    ]);
+    assert.equal(
+      unapprovedNoUpstream.has("a.txt"),
+      true,
+      "Unapproved commit pushed only to private remote must still block push to origin (no @{u})",
+    );
+
+    // Case 2: Triangular workflow where @{u} tracks private/main (up to date) while
+    // remote.pushDefault targets origin (which does not have v3).
+    execFileSync("git", ["branch", "--set-upstream-to=private/main", "main"], { cwd: clone });
+    const unapprovedTriangular = await getGitUnapprovedOutgoingPaths(clone, [
+      { path: "a.txt", expectedHash: hashContent("v2\n") },
+    ]);
+    assert.equal(
+      unapprovedTriangular.has("a.txt"),
+      true,
+      "Triangular workflow pushing to origin must detect unapproved commit already on @{u}=private/main",
+    );
+  });
+
+  it("getGitUnapprovedOutgoingPaths blocks when remote pushurl differs from fetch url", async () => {
+    const fetchBare = join(TMP, "pushurl-fetch.git");
+    const pushBare = join(TMP, "pushurl-target.git");
+    const clone = join(TMP, "pushurl-clone");
+    mkdirSync(fetchBare, { recursive: true });
+    mkdirSync(pushBare, { recursive: true });
+    execFileSync("git", ["init", "--bare", "-b", "main", fetchBare]);
+    execFileSync("git", ["init", "--bare", "-b", "main", pushBare]);
+    execFileSync("git", ["init", "-b", "main", clone]);
+    execFileSync("git", ["config", "user.email", "test@rotunda.dev"], { cwd: clone });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: clone });
+    execFileSync("git", ["remote", "add", "origin", fetchBare], { cwd: clone });
+
+    writeFileSync(join(clone, "a.txt"), "v1\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: clone });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: clone });
+    execFileSync("git", ["push", pushBare, "main"], { cwd: clone });
+
+    // Commit unapproved v3 then restore v2, and push ONLY to the fetch URL
+    // so refs/remotes/origin/main (and @{push}) includes v3 even though pushurl does not.
+    writeFileSync(join(clone, "a.txt"), "v3-fetch-only\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "unapproved v3"], { cwd: clone });
+    writeFileSync(join(clone, "a.txt"), "v2\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "restore v2"], { cwd: clone });
+    execFileSync("git", ["push", "origin", "main"], { cwd: clone });
+
+    // Now configure remote.origin.pushurl to point to the separate push target repo.
+    execFileSync("git", ["remote", "set-url", "--push", "origin", pushBare], { cwd: clone });
+
+    const unapproved = await getGitUnapprovedOutgoingPaths(clone, [
+      { path: "a.txt", expectedHash: hashContent("v2\n") },
+    ]);
+    assert.equal(
+      unapproved.has("a.txt"),
+      true,
+      "Must fail closed when remote pushurl differs from fetch url so fetch-side refs cannot mask unapproved commits",
+    );
+  });
+
+  it("getGitUnapprovedOutgoingPaths detects unapproved commits when the push remote was rewound past a stale tracking ref", async () => {
+    const bare = join(TMP, "rewound-bare.git");
+    const clone = join(TMP, "rewound-clone");
+    mkdirSync(bare, { recursive: true });
+    execFileSync("git", ["init", "--bare", "-b", "main", bare]);
+    execFileSync("git", ["init", "-b", "main", clone]);
+    execFileSync("git", ["config", "user.email", "test@rotunda.dev"], { cwd: clone });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: clone });
+    execFileSync("git", ["remote", "add", "origin", bare], { cwd: clone });
+
+    writeFileSync(join(clone, "a.txt"), "v1\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: clone });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: clone });
+    const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: clone }).toString().trim();
+
+    // Commit unapproved v3 then restore v2 and push to origin so local refs/remotes/origin/main advances.
+    writeFileSync(join(clone, "a.txt"), "v3-unapproved\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "unapproved v3"], { cwd: clone });
+    writeFileSync(join(clone, "a.txt"), "v2\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "restore v2"], { cwd: clone });
+    execFileSync("git", ["push", "origin", "main"], { cwd: clone });
+
+    // Rewind the bare push remote back to baseSha WITHOUT fetching in clone,
+    // leaving clone's cached refs/remotes/origin/main (and @{push}) stale at v2.
+    execFileSync("git", [`--git-dir=${bare}`, "update-ref", "refs/heads/main", baseSha]);
+
+    const unapproved = await getGitUnapprovedOutgoingPaths(clone, [
+      { path: "a.txt", expectedHash: hashContent("v2\n") },
+    ]);
+    assert.equal(
+      unapproved.has("a.txt"),
+      true,
+      "Stale local tracking ref must not hide unapproved v3 commit after push remote was rewound",
+    );
+  });
+
+  it("blocks multi-ref push configurations (push.default=matching and custom remote.push) even when @{push} resolves", async () => {
+    for (const mode of ["matching", "custom-refspec"] as const) {
+      const bare = join(TMP, `multiref-${mode}-bare.git`);
+      const clone = join(TMP, `multiref-${mode}-clone`);
+      mkdirSync(bare, { recursive: true });
+      execFileSync("git", ["init", "--bare", "-b", "main", bare]);
+      execFileSync("git", ["init", "-b", "main", clone]);
+      execFileSync("git", ["config", "user.email", "test@rotunda.dev"], { cwd: clone });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: clone });
+      execFileSync("git", ["remote", "add", "origin", bare], { cwd: clone });
+
+      writeFileSync(join(clone, "a.txt"), "v1\n");
+      execFileSync("git", ["add", "a.txt"], { cwd: clone });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: clone });
+      execFileSync("git", ["push", "-u", "origin", "main"], { cwd: clone });
+
+      // Create a second branch "other", push it, then add an unpushed commit on it.
+      execFileSync("git", ["checkout", "-b", "other"], { cwd: clone });
+      execFileSync("git", ["push", "-u", "origin", "other"], { cwd: clone });
+      const otherRemoteBefore = execFileSync("git", [`--git-dir=${bare}`, "rev-parse", "refs/heads/other"]).toString().trim();
+      writeFileSync(join(clone, "other.txt"), "unapproved other branch commit\n");
+      execFileSync("git", ["add", "other.txt"], { cwd: clone });
+      execFileSync("git", ["commit", "-m", "unpushed on other"], { cwd: clone });
+
+      execFileSync("git", ["checkout", "main"], { cwd: clone });
+      if (mode === "matching") {
+        execFileSync("git", ["config", "push.default", "matching"], { cwd: clone });
+      } else {
+        execFileSync("git", ["config", "--add", "remote.origin.push", "refs/heads/main:refs/heads/main"], { cwd: clone });
+        execFileSync("git", ["config", "--add", "remote.origin.push", "refs/heads/other:refs/heads/other"], { cwd: clone });
+      }
+
+      // Confirm @{push} resolves to origin/main in this setup.
+      const resolvedPush = execFileSync("git", ["rev-parse", "--symbolic-full-name", "@{push}"], { cwd: clone }).toString().trim();
+      assert.equal(resolvedPush, "refs/remotes/origin/main");
+
+      // Commit an approved edit on main; verification must still fail closed under multi-ref config.
+      writeFileSync(join(clone, "a.txt"), "v2\n");
+      execFileSync("git", ["add", "a.txt"], { cwd: clone });
+      execFileSync("git", ["commit", "-m", "approved v2"], { cwd: clone });
+
+      const unapproved = await getGitUnapprovedOutgoingPaths(clone, [
+        { path: "a.txt", expectedHash: hashContent("v2\n") },
+      ]);
+      assert.equal(
+        unapproved.has("a.txt"),
+        true,
+        `${mode}: must fail closed when multi-ref push configuration is active even if @{push} resolves`,
+      );
+
+      // Publishing via gitCommitAndPush must refuse and must NOT advance the second branch on the remote.
+      writeFileSync(join(clone, "a.txt"), "v3\n");
+      await assert.rejects(
+        () => gitCommitAndPush(clone, ["a.txt"], "update a", true),
+        /single verified Git push destination/i,
+        `${mode}: gitCommitAndPush must refuse multi-ref push configuration`,
+      );
+
+      const otherRemoteAfter = execFileSync("git", [`--git-dir=${bare}`, "rev-parse", "refs/heads/other"]).toString().trim();
+      assert.equal(
+        otherRemoteAfter,
+        otherRemoteBefore,
+        `${mode}: second branch 'other' on remote must remain unchanged`,
+      );
+    }
+  });
+
+  it("preserves push.default=simple refusal when local branch tracks a differently named branch on the same remote", async () => {
+    const bare = join(TMP, "simple-mismatch-bare.git");
+    const clone = join(TMP, "simple-mismatch-clone");
+    mkdirSync(bare, { recursive: true });
+    execFileSync("git", ["init", "--bare", "-b", "main", bare]);
+    execFileSync("git", ["init", "-b", "main", clone]);
+    execFileSync("git", ["config", "user.email", "test@rotunda.dev"], { cwd: clone });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: clone });
+    execFileSync("git", ["remote", "add", "origin", bare], { cwd: clone });
+
+    writeFileSync(join(clone, "a.txt"), "v1\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: clone });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: clone });
+
+    // Create local branch "feat" tracking same-remote "origin/main" under push.default=simple.
+    execFileSync("git", ["checkout", "-b", "feat", "--track", "origin/main"], { cwd: clone });
+    execFileSync("git", ["config", "push.default", "simple"], { cwd: clone });
+
+    writeFileSync(join(clone, "a.txt"), "v2\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "feat edit"], { cwd: clone });
+
+    const unapproved = await getGitUnapprovedOutgoingPaths(clone, [
+      { path: "a.txt", expectedHash: hashContent("v2\n") },
+    ]);
+    assert.equal(
+      unapproved.has("a.txt"),
+      true,
+      "push.default=simple with mismatched same-remote upstream must fail closed",
+    );
+
+    writeFileSync(join(clone, "a.txt"), "v3\n");
+    await assert.rejects(
+      () => gitCommitAndPush(clone, ["a.txt"], "update on mismatched simple branch", true),
+      /single verified Git push destination/i,
+      "gitCommitAndPush must refuse instead of creating an unintended refs/heads/feat",
+    );
+
+    const remoteFeat = execFileSync("git", [`--git-dir=${bare}`, "show-ref"]).toString();
+    assert.equal(
+      remoteFeat.includes("refs/heads/feat"),
+      false,
+      "Remote must not have unintended refs/heads/feat created",
+    );
+  });
+
+  it("does not publish reachable annotated tags when push.followTags is enabled", async () => {
+    const bare = join(TMP, "followtags-bare.git");
+    const clone = join(TMP, "followtags-clone");
+    mkdirSync(bare, { recursive: true });
+    execFileSync("git", ["init", "--bare", "-b", "main", bare]);
+    execFileSync("git", ["init", "-b", "main", clone]);
+    execFileSync("git", ["config", "user.email", "test@rotunda.dev"], { cwd: clone });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: clone });
+    execFileSync("git", ["config", "push.followTags", "true"], { cwd: clone });
+    execFileSync("git", ["remote", "add", "origin", bare], { cwd: clone });
+
+    writeFileSync(join(clone, "a.txt"), "v1\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: clone });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: clone });
+
+    // Create a local annotated tag on HEAD before rotunda commits and pushes.
+    execFileSync("git", ["tag", "-a", "v0.1.0-local", "-m", "local annotated tag"], { cwd: clone });
+
+    writeFileSync(join(clone, "a.txt"), "v2\n");
+    const result = await gitCommitAndPush(clone, ["a.txt"], "update a", true);
+    assert.equal(result.pushed, true);
+
+    const remoteTags = execFileSync("git", [`--git-dir=${bare}`, "tag", "-l"]).toString().trim();
+    assert.equal(
+      remoteTags,
+      "",
+      "Reachable annotated tag must remain absent on remote even when push.followTags=true",
+    );
+  });
+
+  it("pushes to create an absent destination branch even when another remote branch already contains HEAD", async () => {
+    const bare = join(TMP, "absent-branch-bare.git");
+    const clone = join(TMP, "absent-branch-clone");
+    mkdirSync(bare, { recursive: true });
+    execFileSync("git", ["init", "--bare", "-b", "main", bare]);
+    execFileSync("git", ["init", "-b", "main", clone]);
+    execFileSync("git", ["config", "user.email", "test@rotunda.dev"], { cwd: clone });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: clone });
+    execFileSync("git", ["remote", "add", "origin", bare], { cwd: clone });
+
+    writeFileSync(join(clone, "a.txt"), "v1\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: clone });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: clone });
+
+    // Create a new local branch "feat" at the exact same commit as origin/main (no upstream set).
+    execFileSync("git", ["checkout", "-b", "feat"], { cwd: clone });
+
+    // Retry with no uncommitted changes: HEAD is already on origin/main,
+    // but refs/heads/feat does not exist on origin yet and must be created.
+    const result = await gitCommitAndPush(clone, ["a.txt"], "retry create feat", true);
+    assert.equal(result.pushed, true, "Must push to create absent destination branch refs/heads/feat");
+
+    const remoteRefs = execFileSync("git", [`--git-dir=${bare}`, "show-ref"]).toString();
+    assert.equal(
+      remoteRefs.includes("refs/heads/feat"),
+      true,
+      "Remote must now contain refs/heads/feat",
+    );
+  });
+
+  it("preserves fast-forward requirement and never force-overwrites a diverged remote branch", async () => {
+    const bare = join(TMP, "ff-preserve-bare.git");
+    const clone = join(TMP, "ff-preserve-clone");
+    mkdirSync(bare, { recursive: true });
+    execFileSync("git", ["init", "--bare", "-b", "main", bare]);
+    execFileSync("git", ["init", "-b", "main", clone]);
+    execFileSync("git", ["config", "user.email", "test@rotunda.dev"], { cwd: clone });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: clone });
+    execFileSync("git", ["remote", "add", "origin", bare], { cwd: clone });
+
+    writeFileSync(join(clone, "a.txt"), "v1\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: clone });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: clone });
+
+    writeFileSync(join(clone, "a.txt"), "v2-remote\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "remote commit"], { cwd: clone });
+    execFileSync("git", ["push", "origin", "main"], { cwd: clone });
+    const remoteTipSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: clone }).toString().trim();
+
+    // Reset local clone back one commit so local history diverges from remoteTipSha
+    // while remoteTipSha still exists locally in the object database.
+    execFileSync("git", ["reset", "--hard", "HEAD~1"], { cwd: clone });
+    writeFileSync(join(clone, "a.txt"), "v2-local-diverged\n");
+
+    await assert.rejects(
+      () =>
+        gitCommitAndPush(clone, ["a.txt"], "diverged local edit", true, {
+          remote: "origin",
+          branch: "main",
+          destinationTipSha: remoteTipSha,
+          outgoingRangeArgs: [`${remoteTipSha}..HEAD`],
+        }),
+      /non-fast-forward/i,
+      "Must reject non-fast-forward push even when verifiedTarget matches remote tip",
+    );
+
+    const remoteTipAfter = execFileSync("git", [`--git-dir=${bare}`, "rev-parse", "refs/heads/main"]).toString().trim();
+    assert.equal(
+      remoteTipAfter,
+      remoteTipSha,
+      "Diverged remote branch must remain untouched and never be force-overwritten",
+    );
+  });
+
+  it("rejects push when HEAD changes between outgoing-history verification and push", async () => {
+    const bare = join(TMP, "head-move-bare.git");
+    const clone = join(TMP, "head-move-clone");
+    mkdirSync(bare, { recursive: true });
+    execFileSync("git", ["init", "--bare", "-b", "main", bare]);
+    execFileSync("git", ["init", "-b", "main", clone]);
+    execFileSync("git", ["config", "user.email", "test@rotunda.dev"], { cwd: clone });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: clone });
+    execFileSync("git", ["remote", "add", "origin", bare], { cwd: clone });
+
+    writeFileSync(join(clone, "a.txt"), "v1\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: clone });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: clone });
+    const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: clone }).toString().trim();
+
+    // Approved commit v2 locally ahead of origin/main.
+    writeFileSync(join(clone, "a.txt"), "v2\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "approved v2"], { cwd: clone });
+
+    const check = await checkGitUnapprovedOutgoingPaths(clone, [
+      { path: "a.txt", expectedHash: hashContent("v2\n") },
+    ]);
+    assert.equal(check.unapprovedPaths.size, 0);
+    assert.ok(check.verifiedTarget, "Expected verifiedTarget from outgoing-history check");
+
+    // Concurrent local commit changes HEAD after verification and before push.
+    writeFileSync(join(clone, "a.txt"), "v3-unchecked\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "unchecked v3"], { cwd: clone });
+
+    await assert.rejects(
+      () => gitCommitAndPush(clone, ["a.txt"], "retry", true, check.verifiedTarget ?? undefined),
+      /HEAD changed|history verification/i,
+      "Must reject push when HEAD changed after outgoing-history verification",
+    );
+
+    const remoteTipAfter = execFileSync("git", [`--git-dir=${bare}`, "rev-parse", "refs/heads/main"]).toString().trim();
+    assert.equal(
+      remoteTipAfter,
+      baseSha,
+      "Remote must remain at baseSha and must NOT receive unchecked HEAD commit",
+    );
   });
 });
 

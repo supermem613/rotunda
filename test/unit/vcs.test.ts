@@ -222,16 +222,19 @@ describe("SodaBackend.publish", () => {
       { ok: true, data: { summary: { opened: 2, ahead: 0 }, files: [] } },
       { ok: true, data: { summary: { opened: 2, ahead: 0 }, files: [] } },
       { ok: true, data: { summary: { opened: 2, ahead: 0 }, files: [] } },
-      { ok: true, data: { summary: { opened: 2, ahead: 0 }, files: [] } },
+      { ok: true, data: { summary: { opened: 0, ahead: 1 }, files: [] } },
+      { ok: true, data: { status: "pushed" } },
     ], calls);
 
-    await new SodaBackend(runner).publish("/repo", ["src\\a.ts", "b.ts"], "msg");
+    const result = await new SodaBackend(runner).publish("/repo", ["src\\a.ts", "b.ts"], "msg");
 
+    assert.deepEqual(result, { committedPaths: ["src/a.ts", "b.ts"], pushed: true });
     assert.deepEqual(calls, [
       ["status"],
       ["change", "rotunda"],
       ["assign", "-c", "rotunda", "src/a.ts", "b.ts"],
       ["submit", "-c", "rotunda", "-d", "msg"],
+      ["status"],
       ["push"],
     ]);
   });
@@ -243,16 +246,19 @@ describe("SodaBackend.publish", () => {
       { ok: true, data: { summary: { opened: 1, ahead: 0 }, files: [] } },
       { ok: true, data: { summary: { opened: 1, ahead: 0 }, files: [] } },
       { ok: true, data: { summary: { opened: 1, ahead: 0 }, files: [] } },
-      { ok: true, data: { summary: { opened: 1, ahead: 0 }, files: [] } },
+      { ok: true, data: { summary: { opened: 0, ahead: 1 }, files: [] } },
+      { ok: true, data: { status: "pushed" } },
     ], calls);
 
-    await new SodaBackend(runner).publish("/repo", ["src\\a.ts", "skills\\noop.md"], "msg");
+    const result = await new SodaBackend(runner).publish("/repo", ["src\\a.ts", "skills\\noop.md"], "msg");
 
+    assert.deepEqual(result, { committedPaths: ["src/a.ts"], pushed: true });
     assert.deepEqual(calls, [
       ["status"],
       ["change", "rotunda"],
       ["assign", "-c", "rotunda", "src/a.ts"],
       ["submit", "-c", "rotunda", "-d", "msg"],
+      ["status"],
       ["push"],
     ]);
   });
@@ -299,11 +305,12 @@ describe("SodaBackend.publish", () => {
       { ok: true, data: { status: "created" } },
       { ok: true, data: { status: "moved" } },
       { ok: true, data: { status: "submitted" } },
+      { ok: true, data: { summary: { opened: 0, ahead: 1 }, files: [] } },
       { ok: false, error: "remote rejected" },
     ], calls);
 
     await assert.rejects(() => new SodaBackend(runner).publish("/repo", ["src\\a.ts"], "msg"), /push failed|remote rejected/);
-    assert.deepEqual(calls, [["status"], ["change", "rotunda"], ["assign", "-c", "rotunda", "src/a.ts"], ["submit", "-c", "rotunda", "-d", "msg"], ["push"]]);
+    assert.deepEqual(calls, [["status"], ["change", "rotunda"], ["assign", "-c", "rotunda", "src/a.ts"], ["submit", "-c", "rotunda", "-d", "msg"], ["status"], ["push"]]);
   });
 
   it("batches assign so no single spawn argv exceeds the Windows cmdline budget", async () => {
@@ -317,16 +324,23 @@ describe("SodaBackend.publish", () => {
     );
 
     const calls: string[][] = [];
+    let statusCount = 0;
     const runner: SodaRunner = async (args) => {
       calls.push([...args]);
       if (args[0] === "status") {
+        statusCount += 1;
         return {
           stdout: JSON.stringify({
             ok: true,
-            data: {
-              summary: { opened: paths.length, ahead: 0 },
-              files: paths.map((path) => openedFile(path)),
-            },
+            data: statusCount === 1
+              ? {
+                summary: { opened: paths.length, ahead: 0 },
+                files: paths.map((path) => openedFile(path)),
+              }
+              : {
+                summary: { opened: 0, ahead: 1 },
+                files: [],
+              },
           }),
           stderr: "",
         };
@@ -356,8 +370,668 @@ describe("SodaBackend.publish", () => {
     assert.deepEqual(assigned.slice().sort(), paths.slice().sort());
     assert.deepEqual(
       calls.filter((call) => call[0] !== "assign"),
-      [["status"], ["change", "rotunda"], ["submit", "-c", "rotunda", "-d", "msg"], ["push"]],
+      [["status"], ["change", "rotunda"], ["submit", "-c", "rotunda", "-d", "msg"], ["status"], ["push"]],
     );
+  });
+
+  it("matches lowercased sd status paths case-insensitively on Windows while preserving intended casing", async () => {
+    const calls: string[][] = [];
+    const runner = createMockRunner([
+      {
+        ok: true,
+        data: {
+          summary: { opened: 2, ahead: 0 },
+          files: [
+            openedFile(".claude/skills/html/skill.md"),
+            openedFile("unrelated/dirty.md"),
+          ],
+        },
+      },
+      { ok: true, data: { status: "created" } },
+      { ok: true, data: { status: "assigned" } },
+      { ok: true, data: { status: "submitted" } },
+      {
+        ok: true,
+        data: {
+          summary: { opened: 1, ahead: 1 },
+          files: [openedFile("unrelated/dirty.md")],
+        },
+      },
+      { ok: true, data: { status: "pushed" } },
+    ], calls);
+
+    const result = await new SodaBackend(runner, "win32").publish(
+      "/repo",
+      [".claude\\skills\\html\\SKILL.md", "skills\\noop.md"],
+      "msg",
+    );
+
+    assert.deepEqual(result, { committedPaths: [".claude/skills/html/SKILL.md"], pushed: true });
+    assert.deepEqual(calls, [
+      ["status"],
+      ["change", "rotunda"],
+      ["assign", "-c", "rotunda", ".claude/skills/html/SKILL.md"],
+      ["submit", "-c", "rotunda", "-d", "msg"],
+      ["status"],
+      ["push"],
+    ]);
+  });
+
+  it("stays case-sensitive when matching sd status paths on POSIX", async () => {
+    const calls: string[][] = [];
+    const runner = createMockRunner([
+      {
+        ok: true,
+        data: {
+          summary: { opened: 1, ahead: 0 },
+          files: [openedFile(".claude/skills/html/skill.md")],
+        },
+      },
+    ], calls);
+
+    const result = await new SodaBackend(runner, "linux").publish(
+      "/repo",
+      [".claude/skills/html/SKILL.md"],
+      "msg",
+    );
+
+    assert.deepEqual(result, { committedPaths: [], pushed: false });
+    assert.deepEqual(calls, [["status"]]);
+  });
+
+  it("assigns deleted move-source paths omitted by sd status while skipping unchanged paths", async () => {
+    const calls: string[][] = [];
+    let statusCount = 0;
+    const runner: SodaRunner = async (args) => {
+      calls.push([...args]);
+      if (args[0] === "status") {
+        statusCount += 1;
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: statusCount === 1
+              ? {
+                summary: { opened: 1, ahead: 0 },
+                files: [{ cl: "default", action: "move", path: "design/system.md", type: "unknown", auto: true }],
+              }
+              : {
+                summary: { opened: 0, ahead: 1 },
+                files: [],
+              },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "diff" && args[1] === "design-system.md") {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: [
+              { kind: "meta" },
+              { kind: "file", action: "delete", path: "design-system.md" },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "diff" && args[1] === "skills/noop.md") {
+        throw new Error("sd diff failed: {\"ok\":false,\"error\":\"soda: no worktree changes for skills/noop.md\"}");
+      }
+      return { stdout: JSON.stringify({ ok: true, data: {} }), stderr: "" };
+    };
+
+    const result = await new SodaBackend(runner, "win32").publish(
+      "/repo",
+      ["design-system.md", "design\\system.md", "skills\\noop.md"],
+      "msg",
+    );
+
+    assert.deepEqual(result, { committedPaths: ["design/system.md", "design-system.md"], pushed: true });
+    assert.deepEqual(calls, [
+      ["status"],
+      ["diff", "design-system.md"],
+      ["diff", "skills/noop.md"],
+      ["change", "rotunda"],
+      ["assign", "-c", "rotunda", "design/system.md", "design-system.md"],
+      ["submit", "-c", "rotunda", "-d", "msg"],
+      ["status"],
+      ["push"],
+    ]);
+  });
+
+  it("fails before pushing when sd submit leaves intended paths uncommitted", async () => {
+    const calls: string[][] = [];
+    let statusCount = 0;
+    const runner: SodaRunner = async (args) => {
+      calls.push([...args]);
+      if (args[0] === "status") {
+        statusCount += 1;
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              summary: { opened: 2, ahead: statusCount > 1 ? 1 : 0 },
+              files: [openedFile("src/a.ts"), openedFile("unrelated/dirty.md")],
+            },
+          }),
+          stderr: "",
+        };
+      }
+      return { stdout: JSON.stringify({ ok: true, data: {} }), stderr: "" };
+    };
+
+    await assert.rejects(
+      () => new SodaBackend(runner, "win32").publish("/repo", ["src\\a.ts"], "msg"),
+      /left 1 intended file\(s\) uncommitted.*src\/a\.ts.*sd status/i,
+    );
+    assert.deepEqual(calls, [
+      ["status"],
+      ["change", "rotunda"],
+      ["assign", "-c", "rotunda", "src/a.ts"],
+      ["submit", "-c", "rotunda", "-d", "msg"],
+      ["status"],
+    ]);
+  });
+
+  it("fails before pushing when post-submit sd status hides a leftover source behind an unrelated move", async () => {
+    const calls: string[][] = [];
+    let statusCount = 0;
+    const runner: SodaRunner = async (args) => {
+      calls.push([...args]);
+      if (args[0] === "status") {
+        statusCount += 1;
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: statusCount === 1
+              ? {
+                summary: { opened: 2, ahead: 0 },
+                files: [
+                  openedFile("src/a.ts"),
+                  { cl: "default", action: "move", path: "unrelated/copied.md", type: "unknown", auto: true },
+                ],
+              }
+              : {
+                summary: { opened: 1, ahead: 1 },
+                files: [
+                  { cl: "default", action: "move", path: "unrelated/copied.md", type: "unknown", auto: true },
+                ],
+              },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "diff" && args[1] === "src/deleted-source.md") {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: [
+              { kind: "meta" },
+              { kind: "file", action: "delete", path: "src/deleted-source.md" },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "diff" && args[1] === "src/a.ts") {
+        throw new Error('sd diff failed: {"ok":false,"error":"soda: no worktree changes for src/a.ts"}');
+      }
+      return { stdout: JSON.stringify({ ok: true, data: {} }), stderr: "" };
+    };
+
+    await assert.rejects(
+      () => new SodaBackend(runner, "win32").publish("/repo", ["src\\a.ts", "src\\deleted-source.md"], "msg"),
+      /left 1 intended file\(s\) uncommitted.*src\/deleted-source\.md.*sd status/i,
+    );
+    assert.equal(calls.some((call) => call[0] === "push"), false);
+  });
+
+  it("assigns only move destination when sd status includes oldPath (sd >= 1.12 co-assignment)", async () => {
+    const calls: string[][] = [];
+    let statusCount = 0;
+    const runner: SodaRunner = async (args) => {
+      calls.push([...args]);
+      if (args[0] === "status") {
+        statusCount += 1;
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: statusCount === 1
+              ? {
+                summary: { opened: 1, ahead: 0 },
+                files: [
+                  {
+                    cl: "default",
+                    action: "move",
+                    oldPath: "design-system.md",
+                    path: "design/system.md",
+                    type: "unknown",
+                    auto: true,
+                  },
+                ],
+              }
+              : {
+                summary: { opened: 0, ahead: 1 },
+                files: [],
+              },
+          }),
+          stderr: "",
+        };
+      }
+      return { stdout: JSON.stringify({ ok: true, data: {} }), stderr: "" };
+    };
+
+    const result = await new SodaBackend(runner, "win32").publish(
+      "/repo",
+      ["design-system.md", "design\\system.md", "skills\\noop.md"],
+      "msg",
+    );
+
+    assert.deepEqual(result, { committedPaths: ["design-system.md", "design/system.md"], pushed: true });
+    assert.deepEqual(calls, [
+      ["status"],
+      ["change", "rotunda"],
+      ["assign", "-c", "rotunda", "design/system.md"],
+      ["submit", "-c", "rotunda", "-d", "msg"],
+      ["status"],
+      ["push"],
+    ]);
+  });
+
+  it("refuses before submitting when sd status pairs an intended deleted oldPath with an unrelated move destination", async () => {
+    const calls: string[][] = [];
+    const runner: SodaRunner = async (args) => {
+      calls.push([...args]);
+      if (args[0] === "status") {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              summary: { opened: 1, ahead: 0 },
+              files: [
+                {
+                  cl: "default",
+                  action: "move",
+                  oldPath: "design-system.md",
+                  path: "unrelated/user-copy.md",
+                  type: "unknown",
+                  auto: true,
+                },
+              ],
+            },
+          }),
+          stderr: "",
+        };
+      }
+      return { stdout: JSON.stringify({ ok: true, data: {} }), stderr: "" };
+    };
+
+    await assert.rejects(
+      () => new SodaBackend(runner, "win32").publish("/repo", ["design-system.md"], "msg"),
+      /unrelated move destination.*unrelated\/user-copy\.md/i,
+    );
+    assert.deepEqual(calls, [["status"]]);
+  });
+
+  it("refuses before submitting when sd status pairs an intended move destination with an unrelated deleted oldPath", async () => {
+    const calls: string[][] = [];
+    const runner: SodaRunner = async (args) => {
+      calls.push([...args]);
+      if (args[0] === "status") {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              summary: { opened: 1, ahead: 0 },
+              files: [
+                {
+                  cl: "default",
+                  action: "move",
+                  oldPath: "unrelated/user-deleted.md",
+                  path: "config/new-copy.md",
+                  type: "unknown",
+                  auto: true,
+                },
+              ],
+            },
+          }),
+          stderr: "",
+        };
+      }
+      return { stdout: JSON.stringify({ ok: true, data: {} }), stderr: "" };
+    };
+
+    await assert.rejects(
+      () => new SodaBackend(runner, "win32").publish("/repo", ["config\\new-copy.md"], "msg"),
+      /unrelated deleted source.*unrelated\/user-deleted\.md/i,
+    );
+    assert.deepEqual(calls, [["status"]]);
+  });
+
+  it("assigns only destination spelling on Windows case-only move (skill.md -> SKILL.md)", async () => {
+    const calls: string[][] = [];
+    let statusCount = 0;
+    const runner: SodaRunner = async (args) => {
+      calls.push([...args]);
+      if (args[0] === "status") {
+        statusCount += 1;
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: statusCount === 1
+              ? {
+                summary: { opened: 1, ahead: 0 },
+                files: [
+                  {
+                    cl: "default",
+                    action: "move",
+                    oldPath: "config/skill.md",
+                    path: "config/SKILL.md",
+                    type: "unknown",
+                    auto: true,
+                  },
+                ],
+              }
+              : {
+                summary: { opened: 0, ahead: 1 },
+                files: [],
+              },
+          }),
+          stderr: "",
+        };
+      }
+      return { stdout: JSON.stringify({ ok: true, data: {} }), stderr: "" };
+    };
+
+    const result = await new SodaBackend(runner, "win32").publish(
+      "/repo",
+      ["config\\skill.md", "config\\SKILL.md"],
+      "msg",
+    );
+
+    assert.deepEqual(result, { committedPaths: ["config/skill.md", "config/SKILL.md"], pushed: true });
+    assert.deepEqual(calls, [
+      ["status"],
+      ["change", "rotunda"],
+      ["assign", "-c", "rotunda", "config/SKILL.md"],
+      ["submit", "-c", "rotunda", "-d", "msg"],
+      ["status"],
+      ["push"],
+    ]);
+  });
+
+  it("fails closed before submitting when sd schema push fails or returns malformed output", async () => {
+    const bare = join(TMP, "bare-schema-fail");
+    const clone = join(TMP, "clone-schema-fail");
+    initBareRepo(bare);
+    cloneRepo(bare, clone);
+    writeFileSync(join(clone, "seed.txt"), "seed\n");
+    execFileSync("git", ["add", "."], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "seed"], { cwd: clone });
+    const branch = execFileSync("git", ["branch", "--show-current"], { cwd: clone, encoding: "utf-8" }).trim();
+    execFileSync("git", ["push", "-u", "origin", branch], { cwd: clone });
+    const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: clone, encoding: "utf-8" }).trim();
+
+    const makeRunner = (schemaImpl: () => Promise<{ stdout: string; stderr: string }>, calls: string[][]): SodaRunner =>
+      async (args) => {
+        calls.push([...args]);
+        if (args[0] === "status") {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                summary: { opened: 1, ahead: 0, head: baseSha, remote: "origin", remoteBranch: branch },
+                files: [{ cl: "default", action: "edit", path: "seed.txt", type: "text", auto: true }],
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "schema" && args[1] === "push") {
+          return schemaImpl();
+        }
+        return { stdout: JSON.stringify({ ok: true, data: {} }), stderr: "" };
+      };
+
+    const throwCalls: string[][] = [];
+    await assert.rejects(
+      () =>
+        new SodaBackend(
+          makeRunner(async () => {
+            throw new Error("sd schema push crashed");
+          }, throwCalls),
+          "win32",
+        ).publish(clone, ["seed.txt"], "msg", {
+          remote: "origin",
+          branch,
+          destinationTipSha: baseSha,
+          outgoingRangeArgs: [`${baseSha}..HEAD`],
+          verifiedHeadSha: baseSha,
+        }),
+      /sd schema push/i,
+    );
+    assert.equal(throwCalls.some((c) => c[0] === "change" || c[0] === "submit" || c[0] === "push"), false);
+
+    const malformedCalls: string[][] = [];
+    await assert.rejects(
+      () =>
+        new SodaBackend(
+          makeRunner(async () => ({ stdout: "{\"unexpected\":true}", stderr: "" }), malformedCalls),
+          "win32",
+        ).publish(clone, ["seed.txt"], "msg", {
+          remote: "origin",
+          branch,
+          destinationTipSha: baseSha,
+          outgoingRangeArgs: [`${baseSha}..HEAD`],
+          verifiedHeadSha: baseSha,
+        }),
+      /sd schema push/i,
+    );
+    assert.equal(malformedCalls.some((c) => c[0] === "change" || c[0] === "submit" || c[0] === "push"), false);
+
+    const malformedFlagCalls: string[][] = [];
+    await assert.rejects(
+      () =>
+        new SodaBackend(
+          makeRunner(
+            async () => ({
+              stdout: JSON.stringify({ commands: [{ path: ["push"], input: { flags: [{}] } }] }),
+              stderr: "",
+            }),
+            malformedFlagCalls,
+          ),
+          "win32",
+        ).publish(clone, ["seed.txt"], "msg", {
+          remote: "origin",
+          branch,
+          destinationTipSha: baseSha,
+          outgoingRangeArgs: [`${baseSha}..HEAD`],
+          verifiedHeadSha: baseSha,
+        }),
+      /sd schema push.*malformed flag/i,
+    );
+    assert.equal(
+      malformedFlagCalls.some((c) => c[0] === "change" || c[0] === "submit" || c[0] === "push"),
+      false,
+    );
+  });
+
+  it("probes sd schema push before final pre-push verification and does not interleave it before sd push", async () => {
+    const bare = join(TMP, "bare-schema-order");
+    const clone = join(TMP, "clone-schema-order");
+    initBareRepo(bare);
+    cloneRepo(bare, clone);
+    writeFileSync(join(clone, "seed.txt"), "seed\n");
+    execFileSync("git", ["add", "."], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "seed"], { cwd: clone });
+    const branch = execFileSync("git", ["branch", "--show-current"], { cwd: clone, encoding: "utf-8" }).trim();
+    execFileSync("git", ["push", "-u", "origin", branch], { cwd: clone });
+    const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: clone, encoding: "utf-8" }).trim();
+    writeFileSync(join(clone, "seed.txt"), "v2\n");
+    execFileSync("git", ["add", "."], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "v2"], { cwd: clone });
+    const headSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: clone, encoding: "utf-8" }).trim();
+
+    const calls: string[][] = [];
+    const runner: SodaRunner = async (args) => {
+      calls.push([...args]);
+      if (args[0] === "status") {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              summary: { opened: 0, ahead: 1, head: headSha, remote: "origin", remoteBranch: branch },
+              files: [],
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "schema" && args[1] === "push") {
+        return {
+          stdout: JSON.stringify({
+            cliVersion: "1.13.0",
+            commands: [{ path: ["push"], input: { flags: [{ name: "-e" }, { name: "-b" }] } }],
+          }),
+          stderr: "",
+        };
+      }
+      return { stdout: JSON.stringify({ ok: true, data: { status: "pushed" } }), stderr: "" };
+    };
+
+    await new SodaBackend(runner, "win32").publish(clone, ["seed.txt"], "msg", {
+      remote: "origin",
+      branch,
+      destinationTipSha: baseSha,
+      outgoingRangeArgs: [`${baseSha}..HEAD`],
+      verifiedHeadSha: headSha,
+    });
+
+    const schemaIdx = calls.findIndex((c) => c[0] === "schema" && c[1] === "push");
+    const lastStatusIdx = calls.map((c) => c[0]).lastIndexOf("status");
+    const pushIdx = calls.findIndex((c) => c[0] === "push");
+    assert.ok(schemaIdx >= 0 && lastStatusIdx > schemaIdx && pushIdx === lastStatusIdx + 1,
+      `Expected schema push before final status verification and push immediately after; calls=${JSON.stringify(calls)}`);
+  });
+
+  it("falls back to plain sd push when sd schema push lacks -e and -b (sd < 1.12 compatibility)", async () => {
+    const bare = join(TMP, "bare-legacy-push");
+    const clone = join(TMP, "clone-legacy-push");
+    initBareRepo(bare);
+    cloneRepo(bare, clone);
+    writeFileSync(join(clone, "seed.txt"), "seed\n");
+    execFileSync("git", ["add", "."], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "seed"], { cwd: clone });
+    const branch = execFileSync("git", ["branch", "--show-current"], { cwd: clone, encoding: "utf-8" }).trim();
+    execFileSync("git", ["push", "-u", "origin", branch], { cwd: clone });
+    const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: clone, encoding: "utf-8" }).trim();
+    writeFileSync(join(clone, "seed.txt"), "v2\n");
+    execFileSync("git", ["add", "."], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "v2"], { cwd: clone });
+    const headSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: clone, encoding: "utf-8" }).trim();
+
+    const calls: string[][] = [];
+    const runner: SodaRunner = async (args) => {
+      calls.push([...args]);
+      if (args[0] === "status") {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              summary: { opened: 0, ahead: 1, head: headSha, remote: "origin", remoteBranch: branch },
+              files: [],
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "schema" && args[1] === "push") {
+        return {
+          stdout: JSON.stringify({
+            cliVersion: "1.9.2",
+            commands: [{ path: ["push"], input: { flags: [{ name: "-r" }, { name: "-t" }, { name: "-f" }, { name: "-n" }] } }],
+          }),
+          stderr: "",
+        };
+      }
+      return { stdout: JSON.stringify({ ok: true, data: { status: "pushed" } }), stderr: "" };
+    };
+
+    const result = await new SodaBackend(runner, "win32").publish(clone, ["seed.txt"], "msg", {
+      remote: "origin",
+      branch,
+      destinationTipSha: baseSha,
+      outgoingRangeArgs: [`${baseSha}..HEAD`],
+      verifiedHeadSha: headSha,
+    });
+    assert.deepEqual(result, { committedPaths: [], pushed: true });
+    assert.equal(calls.some((call) => call[0] === "schema" && call[1] === "push"), true);
+    assert.deepEqual(calls.find((call) => call[0] === "push"), ["push"]);
+  });
+
+  it("passes -e none and -b <remote>/<branch> when sd schema push advertises lease flags on an absent remote branch", async () => {
+    const bare = join(TMP, "bare-absent-push");
+    const clone = join(TMP, "clone-absent-push");
+    initBareRepo(bare);
+    cloneRepo(bare, clone);
+    writeFileSync(join(clone, "seed.txt"), "seed\n");
+    execFileSync("git", ["add", "."], { cwd: clone });
+    execFileSync("git", ["commit", "-m", "seed"], { cwd: clone });
+    const branch = execFileSync("git", ["branch", "--show-current"], { cwd: clone, encoding: "utf-8" }).trim();
+    const headSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: clone, encoding: "utf-8" }).trim();
+
+    const calls: string[][] = [];
+    const runner: SodaRunner = async (args) => {
+      calls.push([...args]);
+      if (args[0] === "status") {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              summary: { opened: 0, ahead: 1, head: headSha, remote: "origin", remoteBranch: branch },
+              files: [],
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "schema" && args[1] === "push") {
+        return {
+          stdout: JSON.stringify({
+            cliVersion: "1.13.0",
+            commands: [{ path: ["push"], input: { flags: [{ name: "-r" }, { name: "-e" }, { name: "-b" }] } }],
+          }),
+          stderr: "",
+        };
+      }
+      return { stdout: JSON.stringify({ ok: true, data: { status: "pushed" } }), stderr: "" };
+    };
+
+    const result = await new SodaBackend(runner, "win32").publish(clone, ["seed.txt"], "msg", {
+      remote: "origin",
+      branch,
+      destinationTipSha: null,
+      outgoingRangeArgs: ["HEAD"],
+      verifiedHeadSha: headSha,
+    });
+    assert.deepEqual(result, { committedPaths: [], pushed: true });
+    assert.equal(calls.some((call) => call[0] === "schema" && call[1] === "push"), true);
+    assert.deepEqual(calls.find((call) => call[0] === "push"), ["push", "-e", "none", "-b", `origin/${branch}`]);
+  });
+
+  it("returns structured PublishResult for no-op, push-only, and committed publishes", async () => {
+    const noopRunner = createMockRunner([
+      { ok: true, data: { summary: { opened: 0, ahead: 0 }, files: [] } },
+    ], []);
+    const noopResult = await new SodaBackend(noopRunner, "win32").publish("/repo", ["skills\\noop.md"], "msg");
+    assert.deepEqual(noopResult, { committedPaths: [], pushed: false });
+
+    const pushOnlyRunner = createMockRunner([
+      { ok: true, data: { summary: { opened: 0, ahead: 1 }, files: [] } },
+      { ok: true, data: { status: "pushed" } },
+    ], []);
+    const pushOnlyResult = await new SodaBackend(pushOnlyRunner, "win32").publish("/repo", ["skills\\noop.md"], "msg");
+    assert.deepEqual(pushOnlyResult, { committedPaths: [], pushed: true });
   });
 });
 

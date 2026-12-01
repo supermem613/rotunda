@@ -18,7 +18,7 @@ describe("updateCommand", () => {
           commands.push("backend.pull");
           return false;
         },
-        publish: async () => {},
+        publish: async () => ({ committedPaths: [], pushed: false }),
       };
       await updateCommand({
         repoRoot,
@@ -45,7 +45,7 @@ describe("updateCommand", () => {
           commands.push("backend.pull");
           return true;
         },
-        publish: async () => {},
+        publish: async () => ({ committedPaths: [], pushed: false }),
       };
       await updateCommand({
         repoRoot,

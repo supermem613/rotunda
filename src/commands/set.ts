@@ -10,6 +10,7 @@ import { withLock } from "../utils/lock.js";
 import { isGitRepo } from "../utils/git.js";
 import { pruneSettingsEqual } from "../core/include-glob.js";
 import { resolveBackend } from "../utils/vcs.js";
+import { publishAndReport } from "./publish-report.js";
 
 export interface SetRootOptions {
   /**
@@ -88,21 +89,20 @@ export async function setCommand(
       saveManifestDocument(cwd, doc);
       console.log(chalk.green("  ✓") + " Updated rotunda.json");
 
+      let publishOk = true;
       if (await isGitRepo(cwd)) {
         const commitMsg = `rotunda set — ${rootName} (${changes.map((c) => c.field).join(", ")})`;
-        try {
-          await backend.publish(cwd, ["rotunda.json"], commitMsg);
-          console.log(chalk.green(`  ✓ Committed and pushed: "${commitMsg}"`));
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          console.log(
-            chalk.yellow("  ⚠ Manifest saved but git commit/push failed. Commit manually."),
-          );
-          console.log(chalk.dim("    " + msg.split("\n").join("\n    ")));
-        }
+        publishOk = await publishAndReport(backend, cwd, ["rotunda.json"], commitMsg, {
+          failureMessage: "Manifest saved but commit/push did not finish. Commit or push manually.",
+        });
       }
 
-      console.log(chalk.green("  ✓ Set complete."));
+      if (publishOk) {
+        console.log(chalk.green("  ✓ Set complete."));
+      } else {
+        process.exitCode = 1;
+        console.log(chalk.yellow("  ⚠ Set finished with unpublished repo changes."));
+      }
     } catch (err) {
       if (err instanceof RotundaError) {
         console.error(chalk.red("Error:") + " " + err.message);

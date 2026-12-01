@@ -1,14 +1,17 @@
 import chalk from "chalk";
 import { loadRepoContext } from "../core/repo-context.js";
 import { loadManifest } from "../core/manifest.js";
-import { loadState, saveState } from "../core/state.js";
+import { loadState, loadPendingPublish } from "../core/state.js";
 import { computeAllChanges } from "../core/engine.js";
 import { withLock } from "../utils/lock.js";
 import { isGitRepo } from "../utils/git.js";
 import { resolveBackend } from "../utils/vcs.js";
+import { hashContent } from "../utils/hash.js";
+import type { Manifest, PendingPublishEntry, PendingStateDelta, SyncState } from "../core/types.js";
+import { retryPendingPublish, applyAndPublishTransaction } from "./publish-report.js";
 import { runTui } from "../tui/screen.js";
 import { initialState, type Row } from "../tui/state.js";
-import { planApply, executeApply, sweepAllConfiguredRoots } from "../sync/apply.js";
+import { planApply, executeApply, sweepAllConfiguredRoots, type ApplyPlan } from "../sync/apply.js";
 
 export async function syncCommand(options: { yes?: boolean }): Promise<void> {
   const ctx = loadRepoContext();
@@ -39,6 +42,7 @@ export async function syncCommand(options: { yes?: boolean }): Promise<void> {
     }
 
     const state = await loadState(cwd);
+    const pendingPublish = await loadPendingPublish(cwd);
 
     // Sweep empty dirs first so the result is visible even when there are no
     // file changes to apply. Empty dirs aren't tracked by git, so this never
@@ -50,7 +54,17 @@ export async function syncCommand(options: { yes?: boolean }): Promise<void> {
 
     const allChanges = await computeAllChanges(manifest, cwd, state);
 
+    const retryOptions = {
+      commandLabel: "Sync",
+      manifest,
+      failureMessage: "Pending repo changes still did not commit/push. Commit or push manually.",
+    };
+
     if (allChanges.length === 0) {
+      if (await retryPendingPublish(backend, cwd, pendingPublish, retryOptions)) {
+        reportPruneSummary(sweepLog);
+        return;
+      }
       reportPruneSummary(sweepLog);
       console.log(chalk.green("✓") + " Everything in sync. No changes detected.");
       return;
@@ -89,34 +103,117 @@ export async function syncCommand(options: { yes?: boolean }): Promise<void> {
 
     const plan = planApply(rowsToApply);
     if (plan.ops.length === 0) {
+      if (await retryPendingPublish(backend, cwd, pendingPublish, retryOptions)) {
+        reportPruneSummary(sweepLog);
+        return;
+      }
       reportPruneSummary(sweepLog);
       console.log(chalk.dim("  Nothing to apply."));
       return;
     }
 
-    const exec = await executeApply(plan, manifest, cwd, state);
-    for (const line of exec.log) {
-      console.log("  " + line);
-    }
+    const { plannedEntries, plannedStateDelta } = buildPlannedSyncPending(plan, manifest, state);
 
-    reportPruneSummary([...sweepLog, ...exec.log]);
-
-    await saveState(cwd, exec.state);
-
-    if (exec.gitPaths.length > 0 && (await isGitRepo(cwd))) {
-      const commitMsg = `rotunda sync — ${exec.gitPaths.length} file(s)`;
-      try {
-        await backend.publish(cwd, exec.gitPaths, commitMsg);
-        console.log(chalk.green(`  ✓ Committed and pushed: "${commitMsg}"`));
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.log(chalk.yellow("  ⚠ Changes applied but git commit/push failed. Commit manually."));
-        console.log(chalk.dim("    " + msg.split("\n").join("\n    ")));
-      }
-    }
-
-    console.log(chalk.green("  ✓ Sync complete."));
+    await applyAndPublishTransaction(backend, cwd, {
+      commandLabel: "Sync",
+      pendingPublish,
+      baseState: state,
+      plannedEntries,
+      plannedStateDelta,
+      manifest,
+      buildCommitMessage: (count) => `rotunda sync — ${count} file(s)`,
+      apply: async () => {
+        const exec = await executeApply(plan, manifest, cwd, state);
+        for (const line of exec.log) {
+          console.log("  " + line);
+        }
+        reportPruneSummary([...sweepLog, ...exec.log]);
+        return { newRepoPaths: exec.gitPaths, nextState: exec.state };
+      },
+      failureMessage: "Changes applied but commit/push did not finish. Commit or push manually.",
+    });
   });
+}
+
+export function buildPlannedSyncPending(
+  plan: ApplyPlan,
+  manifest: Manifest,
+  baseState: SyncState,
+): { plannedEntries: PendingPublishEntry[]; plannedStateDelta: PendingStateDelta[] } {
+  // Record repo writes and verifiable local-disk ops (pull/keep-repo/delete-local)
+  // before apply so an interruption after a pull preserves its baseline while
+  // filterVerifiedStateDeltas skips any local op that did not finish on disk.
+  const plannedEntries: PendingPublishEntry[] = [];
+  const plannedStateDelta: PendingStateDelta[] = [];
+  const now = new Date().toISOString();
+
+  for (const op of plan.ops) {
+    const change = op.row.change;
+    const rootDef = manifest.roots.find((root) => root.repo === change.rootName);
+    if (!rootDef) {
+      continue;
+    }
+    const repoPath = `${rootDef.repo}/${change.relativePath}`.replace(/\\/g, "/");
+    const baseHash = baseState.files[repoPath]?.hash ?? null;
+
+    switch (op.kind) {
+      case "push":
+      case "keep-local":
+        if (change.localHash) {
+          plannedEntries.push({
+            path: repoPath,
+            stateKey: repoPath,
+            expectedHash: change.localHash,
+            fileState: { hash: change.localHash, size: 0, syncedAt: now },
+          });
+        }
+        break;
+      case "delete-repo":
+        plannedEntries.push({
+          path: repoPath,
+          stateKey: repoPath,
+          expectedHash: null,
+          fileState: null,
+        });
+        break;
+      case "merge":
+        if (typeof op.row.mergedContent === "string") {
+          const mergedHash = hashContent(op.row.mergedContent);
+          plannedEntries.push({
+            path: repoPath,
+            stateKey: repoPath,
+            expectedHash: mergedHash,
+            fileState: { hash: mergedHash, size: 0, syncedAt: now },
+          });
+        }
+        break;
+      case "pull":
+      case "keep-repo":
+        if (change.repoHash) {
+          plannedStateDelta.push({
+            stateKey: repoPath,
+            baseHash,
+            fileState: { hash: change.repoHash, size: 0, syncedAt: now },
+            ...(baseState.deferred?.[repoPath] ? { deferred: null } : {}),
+          });
+        }
+        break;
+      case "delete-local":
+        plannedStateDelta.push({
+          stateKey: repoPath,
+          baseHash,
+          fileState: null,
+          ...(baseState.deferred?.[repoPath] ? { deferred: null } : {}),
+        });
+        break;
+      case "defer":
+      case "skip":
+      case "conflict":
+        break;
+    }
+  }
+
+  return { plannedEntries, plannedStateDelta };
 }
 
 function reportPruneSummary(log: string[]): void {

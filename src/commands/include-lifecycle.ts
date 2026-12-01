@@ -17,6 +17,7 @@ import { loadState } from "../core/state.js";
 import { isGitRepo } from "../utils/git.js";
 import { withLock } from "../utils/lock.js";
 import { resolveBackend } from "../utils/vcs.js";
+import { publishAndReport } from "./publish-report.js";
 
 type PromptSession = {
   promptLine(question: string): Promise<string>;
@@ -227,18 +228,20 @@ export async function runIncludeLifecycleCommand(
         console.log();
         console.log(chalk.green("  ✓") + " Updated rotunda.json");
 
+        let publishOk = true;
         if (result.gitPaths.length > 0 && await isGitRepo(cwd)) {
-          try {
-            await backend.publish(cwd, result.gitPaths, plan.commitMessage);
-            console.log(chalk.green(`  ✓ Committed and pushed: "${plan.commitMessage}"`));
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            console.log(chalk.yellow("  ⚠ Changes applied but git commit/push failed. Commit manually."));
-            console.log(chalk.dim("    " + msg.split("\n").join("\n    ")));
-          }
+          publishOk = await publishAndReport(backend, cwd, result.gitPaths, plan.commitMessage, {
+            failureMessage: "Changes applied but commit/push did not finish. Commit or push manually.",
+          });
         }
 
-        console.log(chalk.green(`  ✓ ${kind === "add" ? "Add" : "Remove"} complete.`));
+        const label = kind === "add" ? "Add" : "Remove";
+        if (publishOk) {
+          console.log(chalk.green(`  ✓ ${label} complete.`));
+        } else {
+          process.exitCode = 1;
+          console.log(chalk.yellow(`  ⚠ ${label} finished with unpublished repo changes.`));
+        }
       } catch (err) {
         if (err instanceof RotundaError) {
           console.error(chalk.red("Error:") + " " + err.message);
