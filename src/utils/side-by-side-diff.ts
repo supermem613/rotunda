@@ -637,7 +637,10 @@ export function parseUnifiedDiff(
   }
 
   if (!sawHunk) {
-    if (notices.length > 0 && rawLines.every((l) => l.trim() === "" || l.startsWith("# ") || SYMLINK_NOTE_RE.test(l))) {
+    if (
+      rawDiff.trim() === "" ||
+      (notices.length > 0 && rawLines.every((l) => l.trim() === "" || l.startsWith("# ") || SYMLINK_NOTE_RE.test(l)))
+    ) {
       const noticeRows: DiffRow[] = [{ kind: "notice", header: "No content differences" }];
       return {
         structured: true,

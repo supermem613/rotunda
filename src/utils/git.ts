@@ -13,6 +13,34 @@ export interface GitResult {
   stderr: string;
 }
 
+const GIT_GLOBAL_OPTIONS_WITH_VALUE = new Set([
+  "-c",
+  "-C",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--config-env",
+]);
+
+function gitSubcommand(args: string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") {
+      return undefined;
+    }
+    if (GIT_GLOBAL_OPTIONS_WITH_VALUE.has(arg)) {
+      i++;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      continue;
+    }
+    return arg;
+  }
+  return undefined;
+}
+
 /**
  * Run a git command in the given directory.
  */
@@ -29,7 +57,7 @@ export async function git(
   } catch (err: unknown) {
     const error = err as Error & { stdout?: string; stderr?: string; code?: number };
     // git diff --no-index exits with 1 when files differ — that's not an error
-    if (args[0] === "diff" && error.code === 1) {
+    if (gitSubcommand(args) === "diff" && error.code === 1) {
       return { stdout: error.stdout ?? "", stderr: error.stderr ?? "" };
     }
     throw err;
@@ -815,13 +843,21 @@ export async function isPathIgnored(path: string, cwd: string): Promise<boolean>
 
 /**
  * Get a unified diff between two files using git diff --no-index.
+ * Disables autocrlf, external diff drivers, and textconv so raw byte differences
+ * (such as CRLF vs LF) match hashFile() instead of returning empty output.
  */
 export async function gitDiffFiles(
   file1: string,
   file2: string,
   color = false
 ): Promise<string> {
-  const args = ["diff", "--no-index", color ? "--color" : "--no-color", "--", file1, file2];
+  const args = [
+    "-c", "core.autocrlf=false",
+    "-c", "core.safecrlf=false",
+    "diff", "--no-index", "--no-ext-diff", "--no-textconv",
+    color ? "--color" : "--no-color",
+    "--", file1, file2,
+  ];
 
   // git diff --no-index doesn't need a repo, cwd doesn't matter
   const result = await git(args, ".");

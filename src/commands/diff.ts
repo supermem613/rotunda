@@ -154,6 +154,8 @@ export async function diffCommand(
             });
             if (diff) {
               console.log(diff);
+            } else {
+              console.log(chalk.dim("  (no content differences)"));
             }
           } catch {
             console.log(chalk.dim(`  (could not diff ${safeRelPath})`));
@@ -177,16 +179,14 @@ export async function diffCommand(
             file1Role: "repo",
             file2Role: "local",
           });
-          if (rawDiff) {
-            const parsed = parseUnifiedDiff(rawDiff, { leftIs: "repo" });
-            const lines = renderSideBySideDiff(parsed, {
-              width,
-              color: useColor,
-              change: c,
-              mode: "side-by-side",
-            });
-            console.log(lines.join("\n"));
-          }
+          const parsed = parseUnifiedDiff(rawDiff, { leftIs: "repo" });
+          const lines = renderSideBySideDiff(parsed, {
+            width,
+            color: useColor,
+            change: c,
+            mode: "side-by-side",
+          });
+          console.log(lines.join("\n"));
         } catch {
           console.log(chalk.dim(`  (could not diff ${safeRelPath})`));
         }

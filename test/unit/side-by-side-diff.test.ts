@@ -113,6 +113,14 @@ describe("parseUnifiedDiff", () => {
     assert.equal(plain.structured, false);
     assert.equal(plain.rows.length, 3);
   });
+
+  it("returns a structured no-content-differences notice for an empty diff", () => {
+    const empty = parseUnifiedDiff("");
+    assert.deepEqual(
+      { structured: empty.structured, rows: empty.rows },
+      { structured: true, rows: [{ kind: "notice", header: "No content differences" }] },
+    );
+  });
 });
 
 describe("computeIntralineSpans", () => {

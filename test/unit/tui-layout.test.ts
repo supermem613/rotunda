@@ -186,6 +186,14 @@ describe("layout / diff modal uses cached lines", () => {
     const out = stripAnsi(render(state));
     assert.match(out, /loading diff…/);
   });
+
+  it("shows a notice instead of blank lines when diff-loaded returns empty output", () => {
+    let state: AppState = initialState([fc({ action: "modified", side: "local" })], { cols: 120, rows: 24 });
+    state = reduce(state, { type: "key", key: { name: "enter" } });
+    state = reduce(state, { type: "diff-loaded", rowIndex: 0, diff: "" });
+    const out = stripAnsi(render(state));
+    assert.match(out, /No content differences/);
+  });
 });
 
 describe("renderFrame / frame reset sequence", () => {

@@ -954,6 +954,43 @@ describe("gitDiffFiles", () => {
     const diff = await gitDiffFiles(f1, f2);
     assert.equal(diff, "");
   });
+
+  it("returns diff output for CRLF-vs-LF differences even when core.autocrlf is true", async () => {
+    mkdirSync(TMP, { recursive: true });
+    const repoFile = join(TMP, "crlf.txt");
+    const localFile = join(TMP, "lf.txt");
+    writeFileSync(repoFile, "first line\r\nsecond line\r\n");
+    writeFileSync(localFile, "first line\nsecond line\n");
+
+    const prevCount = process.env.GIT_CONFIG_COUNT;
+    const prevKey = process.env.GIT_CONFIG_KEY_0;
+    const prevVal = process.env.GIT_CONFIG_VALUE_0;
+    process.env.GIT_CONFIG_COUNT = "1";
+    process.env.GIT_CONFIG_KEY_0 = "core.autocrlf";
+    process.env.GIT_CONFIG_VALUE_0 = "true";
+    try {
+      const diff = await gitDiffFiles(repoFile, localFile);
+      assert.ok(diff.includes("@@ -1,2 +1,2 @@"), `expected hunk header, got: ${JSON.stringify(diff)}`);
+      assert.ok(diff.includes("-first line\r\n"), "expected CRLF removed line");
+      assert.ok(diff.includes("+first line\n"), "expected LF added line");
+    } finally {
+      if (prevCount === undefined) {
+        delete process.env.GIT_CONFIG_COUNT;
+      } else {
+        process.env.GIT_CONFIG_COUNT = prevCount;
+      }
+      if (prevKey === undefined) {
+        delete process.env.GIT_CONFIG_KEY_0;
+      } else {
+        process.env.GIT_CONFIG_KEY_0 = prevKey;
+      }
+      if (prevVal === undefined) {
+        delete process.env.GIT_CONFIG_VALUE_0;
+      } else {
+        process.env.GIT_CONFIG_VALUE_0 = prevVal;
+      }
+    }
+  });
 });
 
 describe("renderContentDiff", () => {
@@ -1106,5 +1143,19 @@ describe("git helper", () => {
 
   it("throws for invalid git commands", async () => {
     await assert.rejects(() => git(["not-a-real-command"], REPO));
+  });
+
+  it("treats exit code 1 from diff subcommand as valid even after -c options", async () => {
+    const f1 = join(TMP, "diff-opt-1.txt");
+    const f2 = join(TMP, "diff-opt-2.txt");
+    writeFileSync(f1, "alpha\n");
+    writeFileSync(f2, "beta\n");
+
+    const result = await git(
+      ["-c", "core.autocrlf=false", "diff", "--no-index", "--no-color", "--", f1, f2],
+      REPO,
+    );
+    assert.ok(result.stdout.includes("-alpha"), result.stdout);
+    assert.ok(result.stdout.includes("+beta"), result.stdout);
   });
 });
