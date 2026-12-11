@@ -82,10 +82,11 @@ program
 
 program
   .command("diff")
-  .description("Show file-level diffs for modified files")
+  .description("Show side-by-side LOCAL vs. REMOTE diffs for changed files")
   .argument("[root]", "Filter to a specific sync root")
   .option("--stat", "Summary only (files changed, insertions, deletions)")
   .option("--name-only", "Just list changed file paths")
+  .option("--unified", "Show unified diff instead of side-by-side view")
   .option("--open", "Open each changed file in VS Code diff viewer")
   .option("--html", "Generate interactive HTML diff report in browser")
   .action(diffCommand);
