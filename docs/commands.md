@@ -207,22 +207,24 @@ rotunda diff [root] [options]
 |---------------|--------------------------------------------------------------------|
 | `--stat`      | Summary only — show counts of added, modified, deleted, conflicts  |
 | `--name-only` | List only the changed file paths, one per line                     |
+| `--unified`   | Show classic unified diff instead of side-by-side `LOCAL` vs `REMOTE` |
 | `--open`      | Open each changed file in the VS Code diff viewer                  |
 | `--html`      | Generate an interactive HTML diff report and open in browser       |
 
 **Default output:**
 
-With no flags, rotunda uses `git diff --no-index` to produce a unified diff between the repo and local copies of each file. Output is grouped by root:
+With no flags, rotunda renders a side-by-side `LOCAL` (left) vs. `REMOTE` (right) diff with aligned line numbers, direction-aware headers (`PUSH →`, `← PULL`, `CONFLICT ⚠`), intraline change highlights, and soft-wrapping. Terminals narrower than 80 columns automatically fall back to a labeled unified view. Output is grouped by root:
 
 ```
 ── claude ─────────────────────────────────────────────────────
-diff --git a/.claude/CLAUDE.md b/CLAUDE.md
---- a/.claude/CLAUDE.md
-+++ b/CLAUDE.md
-@@ -1,5 +1,6 @@
- # Claude Configuration
-+## New Section
- ...
+
+CLAUDE.md  PUSH → (local modified)
+LOCAL (changed)                      →  REMOTE (repo)
+─────────────────────────────────────┼─────────────────────────────────────
+@@ LOCAL L1–6  ↔  REMOTE L1–5 @@
+  1   # Claude Configuration         │    1   # Claude Configuration
+  2 + ## New Section                 →      ·
+  3   ...                            │    2   ...
 
   + skills/new-skill/SKILL.md (added locally)
   - hooks/old-hook.ts (deleted locally)

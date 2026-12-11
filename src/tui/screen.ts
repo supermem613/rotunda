@@ -170,6 +170,17 @@ function currentViewport(stdout: NodeJS.WriteStream): Viewport {
 // Side-effect helpers (only called from runTui)
 // ────────────────────────────────────────────────────────────
 
+async function readSingleSideDiffText(filePath: string, header: string, linePrefix: string): Promise<string> {
+  const buf = await readFile(filePath).catch(() => null);
+  if (!buf) {
+    return `${header}\n${linePrefix}(unreadable)`;
+  }
+  if (buf.subarray(0, 8192).includes(0)) {
+    return `Binary files local and repo differ`;
+  }
+  return `${header}\n${prefix(buf.toString("utf-8"), linePrefix)}`;
+}
+
 async function loadDiff(rowIndex: number, opts: RunTuiOptions): Promise<string> {
   const row = opts.changes[rowIndex];
   const root = opts.manifest.roots.find((r) => r.repo === row.rootName);
@@ -180,20 +191,22 @@ async function loadDiff(rowIndex: number, opts: RunTuiOptions): Promise<string> 
   const repoFile = join(opts.cwd, root.repo, row.relativePath);
   try {
     if (row.action === "added" && row.side === "local") {
-      const content = await readFile(localFile, "utf-8").catch(() => "(unreadable)");
-      return `+++ local (new file)\n${prefix(content, "+ ")}`;
+      return await readSingleSideDiffText(localFile, "+++ local (new file)", "+ ");
     }
     if (row.action === "added" && row.side === "repo") {
-      const content = await readFile(repoFile, "utf-8").catch(() => "(unreadable)");
-      return `+++ repo (new file)\n${prefix(content, "+ ")}`;
+      return await readSingleSideDiffText(repoFile, "+++ repo (new file)", "+ ");
     }
     if (row.action === "deleted" && row.side === "local") {
-      const content = await readFile(repoFile, "utf-8").catch(() => "(unreadable)");
-      return `--- local (deleted)\n${prefix(content, "- ")}`;
+      return await readSingleSideDiffText(repoFile, "--- local (deleted)", "- ");
     }
     if (row.action === "deleted" && row.side === "repo") {
-      const content = await readFile(localFile, "utf-8").catch(() => "(unreadable)");
-      return `--- repo (deleted)\n${prefix(content, "- ")}`;
+      return await readSingleSideDiffText(localFile, "--- repo (deleted)", "- ");
+    }
+    if (row.action === "conflict" && !row.localHash && row.repoHash) {
+      return await readSingleSideDiffText(repoFile, "--- local (deleted)", "- ");
+    }
+    if (row.action === "conflict" && row.localHash && !row.repoHash) {
+      return await readSingleSideDiffText(localFile, "--- repo (deleted)", "- ");
     }
     return await renderContentDiff(repoFile, localFile, {
       file1Role: "repo",

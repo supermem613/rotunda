@@ -89,6 +89,71 @@ describe("layout / diff modal", () => {
     assert.ok(state.diffScroll < 9, "single pageup must move the view");
   });
 
+  it("renders side-by-side LOCAL vs REMOTE columns at wide viewports and toggles unified with v", () => {
+    let state: AppState = initialState(
+      [fc({ action: "modified", side: "repo", repoHash: "rh" })],
+      { cols: 120, rows: 24 },
+    );
+    state = reduce(state, { type: "key", key: { name: "enter" } });
+    state = reduce(state, {
+      type: "diff-loaded",
+      rowIndex: 0,
+      diff: [
+        "--- a/repo/a.md",
+        "+++ b/local/a.md",
+        "@@ -1,3 +1,3 @@",
+        " same",
+        "-remoteVal",
+        "+localVal",
+        " end",
+      ].join("\n"),
+    });
+
+    const sbsOut = stripAnsi(render(state));
+    noLineExceeds(render(state), 120);
+    // Column header puts LOCAL on left and REMOTE on right.
+    assert.ok(sbsOut.indexOf("LOCAL") >= 0 && sbsOut.indexOf("REMOTE") > sbsOut.indexOf("LOCAL"));
+    // Paired modified line puts localVal to the left of remoteVal on the same visual row.
+    const pairedLine = sbsOut.split("\n").find((l) => l.includes("localVal") && l.includes("remoteVal"));
+    assert.ok(pairedLine, "expected localVal and remoteVal side by side on one row");
+    assert.ok(pairedLine.indexOf("localVal") < pairedLine.indexOf("remoteVal"));
+
+    // Pressing v toggles to unified mode.
+    state = reduce(state, { type: "key", key: { name: "v" } });
+    assert.equal(state.diffMode, "unified");
+    const unifiedOut = stripAnsi(render(state));
+    noLineExceeds(render(state), 120);
+    assert.match(unifiedOut, /localVal/);
+    assert.match(unifiedOut, /remoteVal/);
+    // Pressing v again returns to side-by-side mode.
+    state = reduce(state, { type: "key", key: { name: "v" } });
+    assert.equal(state.diffMode, "side-by-side");
+  });
+
+  it("diff modal fits viewport and emits EOL on every line across sizes", () => {
+    const diff = [
+      "--- a/repo/a.md",
+      "+++ b/local/a.md",
+      "@@ -1,2 +1,2 @@",
+      "-const remoteLong = " + "R".repeat(80),
+      "+const localLong = " + "L".repeat(80),
+      " unchanged",
+    ].join("\n");
+    for (const [cols, rows] of [[80, 24], [120, 40], [40, 12]] as Array<[number, number]>) {
+      let state: AppState = initialState(
+        [fc({ action: "conflict", side: "both", repoHash: "rh" })],
+        { cols, rows },
+      );
+      state = reduce(state, { type: "key", key: { name: "enter" } });
+      state = reduce(state, { type: "diff-loaded", rowIndex: 0, diff });
+      const frame = renderFrame(state);
+      noLineExceeds(render(state), cols);
+      for (const line of frame.split("\n")) {
+        assert.ok(line.includes("\x1b[K"), `diff frame line missing \\x1b[K at ${cols}x${rows}`);
+      }
+    }
+  });
+
   it("end jumps to bottom, home jumps to top", () => {
     let state: AppState = initialState([fc({ action: "modified", side: "local" })], { cols: 80, rows: 24 });
     state = reduce(state, { type: "key", key: { name: "enter" } });

@@ -16,6 +16,13 @@ import {
   diffPageSize,
 } from "./state.js";
 import { colorAction, actionEffect, rowAnnotation } from "./theme.js";
+import {
+  displayWidth,
+  getSideBySideBodyCount,
+  renderSideBySideWindow,
+  sanitizeTerminalText,
+  truncateCells,
+} from "../utils/side-by-side-diff.js";
 
 const ANSI_HIDE_CURSOR = "\x1b[?25l";
 // Cursor home: move to (1,1) without clearing the screen first. Each rendered
@@ -187,38 +194,63 @@ function renderDiff(state: AppState): string {
     return lines.join("\n");
   }
 
-  const path = row.change.rootName + "/" + row.change.relativePath;
-  lines.push(padRow(chalk.bold("DIFF — " + path) + "  " + colorAction(row.action), cols));
-  lines.push(separator(cols));
-
+  const path = sanitizeTerminalText(row.change.rootName + "/" + row.change.relativePath);
   const page = diffPageSize(state);
-  // Lines are normalised (CR stripped, tabs expanded) and cached on the row
-  // by the reducer's diff-loaded handler, so this render is a pure slice —
-  // no per-frame O(N) string work, even for multi-megabyte diffs.
-  const diffLines = row.diffLines ?? ["(loading diff…)"];
-  const start = Math.min(state.diffScroll, Math.max(0, diffLines.length - page));
-  const end = Math.min(diffLines.length, start + page);
 
-  for (let i = start; i < end; i++) {
-    const line = diffLines[i];
-    if (line.startsWith("+++") || line.startsWith("---")) {
-      lines.push(padRow(chalk.bold(line), cols));
-    } else if (line.startsWith("+")) {
-      lines.push(padRow(chalk.green(line), cols));
-    } else if (line.startsWith("-")) {
-      lines.push(padRow(chalk.red(line), cols));
-    } else if (line.startsWith("@@")) {
-      lines.push(padRow(chalk.cyan(line), cols));
-    } else {
-      lines.push(padRow(chalk.dim(line), cols));
+  if (row.parsedDiff?.structured) {
+    const renderOpts = {
+      width: Math.max(1, cols - 1),
+      color: true,
+      mode: state.diffMode,
+      change: row.change,
+      resolvedAction: row.action,
+    };
+    const total = getSideBySideBodyCount(row.parsedDiff, renderOpts);
+    const start = Math.min(state.diffScroll, Math.max(0, total - page));
+    const parts = renderSideBySideWindow(row.parsedDiff, renderOpts, start, page);
+    const end = Math.min(total, start + parts.bodyLines.length);
+    const modeTag = chalk.dim(`[${parts.effectiveMode}]`);
+    const posTag = total > 0 ? chalk.dim(` ${start + 1}–${end}/${total}`) : "";
+
+    lines.push(padRow(chalk.bold("DIFF — " + path) + "  " + colorAction(row.action) + "  " + modeTag + posTag, cols));
+    for (const h of parts.headerLines) {
+      lines.push(padRow(h, cols));
     }
-  }
-  for (let i = end - start; i < page; i++) {
-    lines.push(EOL);
+    for (const line of parts.bodyLines) {
+      lines.push(padRow(line, cols));
+    }
+    for (let i = parts.bodyLines.length; i < page; i++) {
+      lines.push(EOL);
+    }
+  } else {
+    lines.push(padRow(chalk.bold("DIFF — " + path) + "  " + colorAction(row.action), cols));
+    lines.push(separator(cols));
+
+    const diffLines = row.diffLines ?? ["(loading diff…)"];
+    const start = Math.min(state.diffScroll, Math.max(0, diffLines.length - page));
+    const end = Math.min(diffLines.length, start + page);
+
+    for (let i = start; i < end; i++) {
+      const line = sanitizeTerminalText(diffLines[i]);
+      if (line.startsWith("+++") || line.startsWith("---")) {
+        lines.push(padRow(chalk.bold(line), cols));
+      } else if (line.startsWith("+")) {
+        lines.push(padRow(chalk.green(line), cols));
+      } else if (line.startsWith("-")) {
+        lines.push(padRow(chalk.red(line), cols));
+      } else if (line.startsWith("@@")) {
+        lines.push(padRow(chalk.cyan(line), cols));
+      } else {
+        lines.push(padRow(chalk.dim(line), cols));
+      }
+    }
+    for (let i = end - start; i < page; i++) {
+      lines.push(EOL);
+    }
   }
 
   lines.push(padRow(
-    chalk.dim("ESC/q close · ↑/↓ scroll · PgUp/PgDn page · Home/End jump · ←/→ change action · m merge · e edit · d defer"),
+    chalk.dim("ESC/q close · ↑/↓ scroll · PgUp/PgDn · Home/End · v split/unified · ←/→ action · m merge · e edit · d defer"),
     cols,
   ));
   return lines.join("\n");
@@ -303,7 +335,7 @@ function separator(cols: number): string {
 }
 
 function centered(s: string, cols: number): string {
-  const visLen = stripAnsi(s).length;
+  const visLen = displayWidth(s);
   if (visLen >= cols - 1) {
     return truncateVisible(s, cols - 1);
   }
@@ -345,26 +377,6 @@ export function stripAnsi(s: string): string {
  * Final reset code is appended to avoid bleeding colour past the edge.
  */
 function truncateVisible(s: string, max: number): string {
-  let out = "";
-  let visible = 0;
-  let i = 0;
-  while (i < s.length && visible < max) {
-    if (s[i] === "\x1b" && s[i + 1] === "[") {
-      // CSI sequence: ESC [ params… final-byte (any letter A–Z, a–z)
-      let j = i + 2;
-      while (j < s.length && !/[A-Za-z]/.test(s[j])) {
-        j++;
-      }
-      if (j >= s.length) {
-        break;
-      }
-      out += s.slice(i, j + 1);
-      i = j + 1;
-      continue;
-    }
-    out += s[i];
-    visible++;
-    i++;
-  }
-  return out + "\x1b[0m";
+  const clipped = truncateCells(s, max);
+  return clipped.endsWith("\x1b[0m") ? clipped : clipped + "\x1b[0m";
 }

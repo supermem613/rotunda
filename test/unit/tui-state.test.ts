@@ -534,4 +534,32 @@ describe("resize", () => {
     // With a much taller viewport, scroll should pull back toward 0.
     assert.ok(s.listScroll <= beforeScroll);
   });
+
+  it("toggles diffMode with v and re-clamps structured diff scroll on mode switch and resize", () => {
+    let s: AppState = initialState([fc({ action: "modified", side: "local" })], vp(20, 100));
+    s = reduce(s, k("enter"));
+    assert.equal(s.diffMode, "side-by-side");
+    const hunkLines = Array.from({ length: 30 }, (_, i) => ` line ${i} ${"x".repeat(45)}`);
+    const diff = [
+      "--- a/config.json",
+      "+++ b/config.json",
+      "@@ -1,30 +1,30 @@",
+      ...hunkLines,
+    ].join("\n");
+    s = reduce(s, { type: "diff-loaded", rowIndex: 0, diff });
+    s = reduce(s, k("end"));
+    const sideScroll = s.diffScroll;
+    assert.ok(sideScroll > 0, "long wrapped side-by-side diff should scroll");
+
+    s = reduce(s, k("v"));
+    assert.equal(s.diffMode, "unified");
+    assert.ok(s.diffScroll <= sideScroll, "switching to unified re-clamps scroll when fewer wrapped lines exist");
+
+    s = reduce(s, k("v"));
+    assert.equal(s.diffMode, "side-by-side");
+
+    s = reduce(s, k("end"));
+    s = reduce(s, { type: "resize", viewport: { cols: 160, rows: 80 } });
+    assert.equal(s.diffScroll, 0, "growing viewport past total body lines re-clamps diffScroll to 0");
+  });
 });

@@ -10,6 +10,12 @@
  */
 
 import type { FileChange, Manifest } from "../core/types.js";
+import {
+  getSideBySideBodyCount,
+  parseUnifiedDiff,
+  type DiffViewMode,
+  type ParsedDiff,
+} from "../utils/side-by-side-diff.js";
 
 /** What we will actually do with a row when the user hits Apply. */
 export type ResolvedAction =
@@ -55,6 +61,8 @@ export interface Row {
    * ESC / scroll responsive when the diff is large.
    */
   diffLines?: string[];
+  /** Parsed structured diff for side-by-side / labeled-unified rendering. */
+  parsedDiff?: ParsedDiff;
   /**
    * True when this row is a delete on a root that has `pruneEmptyDirs: true`
    * in the manifest. Surfaced as a UI hint in the preview so the user knows
@@ -89,6 +97,8 @@ export interface AppState {
   listScroll: number;
   /** Vertical scroll offset within the modal diff overlay. */
   diffScroll: number;
+  /** Active display mode inside the diff modal (toggled with 'v'). */
+  diffMode: DiffViewMode;
   /** Last status / error message shown in the footer. Cleared on next event. */
   message?: string;
   /** Set true when user confirms apply preview; the runner consumes & exits. */
@@ -229,6 +239,7 @@ export function initialState(
     conflictsOnly: false,
     listScroll: 0,
     diffScroll: 0,
+    diffMode: "side-by-side",
     applyConfirmed: false,
     quit: false,
     viewport,
@@ -295,14 +306,17 @@ export function reduce(state: AppState, event: Event): AppState {
   const base: AppState = state.message ? { ...state, message: undefined } : state;
 
   switch (event.type) {
-    case "resize":
-      return clampScroll({ ...base, viewport: event.viewport });
+    case "resize": {
+      const resized = clampScroll({ ...base, viewport: event.viewport });
+      return resized.view === "diff" ? setDiffScroll(resized, resized.diffScroll) : resized;
+    }
 
     case "diff-loaded": {
       const rows = base.rows.slice();
       rows[event.rowIndex] = {
         ...rows[event.rowIndex],
         diffLines: normalizeDiff(event.diff),
+        parsedDiff: parseUnifiedDiff(event.diff),
       };
       const next = { ...base, rows };
       // Re-clamp scroll now that we know real line count (handles
@@ -475,6 +489,10 @@ function reduceDiff(state: AppState, key: Key): AppState {
       return setDiffScroll(state, 0);
     case "end":
       return setDiffScroll(state, Number.MAX_SAFE_INTEGER);
+    case "v": {
+      const diffMode: DiffViewMode = state.diffMode === "side-by-side" ? "unified" : "side-by-side";
+      return setDiffScroll({ ...state, diffMode }, state.diffScroll);
+    }
     // Per-row action keys also work inside the modal so the user can decide
     // while still reading the diff.
     case "left":
@@ -670,20 +688,35 @@ export function listPageSize(state: AppState): number {
   return Math.max(1, state.viewport.rows - 6);
 }
 
-/** Number of rows visible in the diff modal. Title + footer take 3. */
+/**
+ * Number of body rows visible in the diff modal.
+ * Structured diffs pin a 2-row LOCAL/REMOTE column header + divider below the title (4 reserved rows);
+ * loading / unstructured fallback views reserve title + separator + footer (3 rows).
+ */
 export function diffPageSize(state: AppState): number {
-  return Math.max(1, state.viewport.rows - 3);
+  const row = state.rows[state.cursor];
+  const reserved = row?.parsedDiff?.structured ? 4 : 3;
+  return Math.max(1, state.viewport.rows - reserved);
 }
 
 /**
- * Clamp diff scroll against the current row's diff length. Pure.
+ * Clamp diff scroll against the current row's rendered diff length. Pure.
  * Bug fix: without clamping, pagedown past EOF inflates diffScroll, then
  * pageup/up has to subtract many invisible "ghost" lines before the view
  * actually moves.
  */
 function setDiffScroll(state: AppState, requested: number): AppState {
   const row = state.rows[state.cursor];
-  const totalLines = row?.diffLines?.length ?? 0;
+  let totalLines = row?.diffLines?.length ?? 0;
+  if (row?.parsedDiff?.structured) {
+    totalLines = getSideBySideBodyCount(row.parsedDiff, {
+      width: Math.max(1, state.viewport.cols - 1),
+      color: false,
+      mode: state.diffMode,
+      change: row.change,
+      resolvedAction: row.action,
+    });
+  }
   const max = Math.max(0, totalLines - diffPageSize(state));
   const clamped = Math.max(0, Math.min(requested, max));
   return { ...state, diffScroll: clamped };
