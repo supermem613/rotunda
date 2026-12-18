@@ -12,9 +12,7 @@ import {
   sodaPreflight,
   SodaBackend,
   SODA_ASSIGN_ARGV_JOIN_BUDGET,
-  hasSodaWorkspaceMarkers,
   isSodaGitInterlockError,
-  isSodaManagedRepo,
   type SodaRunner,
 } from "../../src/utils/vcs.js";
 
@@ -215,6 +213,210 @@ describe("resolveSelfUpdateBackend", () => {
 });
 
 describe("SodaBackend.publish", () => {
+  it("uses Soda's guarded submit and push in one operation on an approved source and destination", async () => {
+    const source = "a".repeat(40);
+    const tip = "b".repeat(40);
+    const commit = "c".repeat(40);
+    const path = "skills/[literal].md";
+    const calls: string[] = [];
+    const backend = new SodaBackend(async (args, _cwd, input) => {
+      calls.push(args[0]);
+      switch (args[0]) {
+        case "schema":
+          return { stdout: JSON.stringify({ commands: [{ path: ["submit"], input: {
+            flags: ["-f", "-0", "-o", "-p", "-s", "-e", "-b"].map((name) => ({ name })),
+          } }] }), stderr: "" };
+        case "status":
+          return { stdout: JSON.stringify({ ok: true, data: {
+            summary: { initialized: true, head: source, remote: "origin", remoteBranch: "main" },
+            files: [openedFile(path)],
+          } }), stderr: "" };
+        case "submit":
+          if (input === path && args.join(" ") === `submit -d msg -f - -0 -o -p -s ${source} -b origin/main -e ${tip}`) {
+            return { stdout: JSON.stringify({ ok: true, data: [{
+              commit, parents: [source], committedPaths: [path], remainingOpened: [],
+              push: { status: "published", commit },
+            }] }), stderr: "" };
+          }
+      }
+      throw new Error(`unexpected command: ${args.join(" ")}`);
+    });
+
+    const result = await backend.publish("/repo", [path], "msg", {
+      remote: "origin", branch: "main", destinationTipSha: tip, verifiedHeadSha: source, outgoingRangeArgs: [],
+    });
+    assert.deepEqual({ result, calls }, {
+      result: { committedPaths: [path], pushed: true }, calls: ["status", "schema", "submit"],
+    });
+  });
+
+  it("uses one scoped submit for a large literal path list without a temporary changelist", async () => {
+    const paths = Array.from({ length: 180 }, (_, i) => `skills/long-directory-name/long-filename-number-${i}.md`);
+    paths[0] = "skills/[literal]...file.md";
+    const calls: string[] = [];
+    const runner: SodaRunner = async (args, _cwd, input) => {
+      calls.push(args[0]);
+      switch (args[0]) {
+        case "schema":
+          return { stdout: JSON.stringify({ commands: [{ path: ["submit"], input: {
+            flags: ["-f", "-0", "-o"].map((name) => ({ name })),
+          } }] }), stderr: "" };
+        case "status":
+          return { stdout: JSON.stringify({ ok: true, data: {
+            summary: { initialized: true, head: "base", ahead: 0 },
+            files: paths.map(openedFile),
+          } }), stderr: "" };
+        case "submit":
+          if (JSON.stringify(args.slice(1)) === JSON.stringify(["-d", "msg", "-f", "-", "-0", "-o"])) {
+            return { stdout: JSON.stringify({ ok: true, data: [{
+              commit: "new", parents: ["base"], committedPaths: input?.split("\0").filter(Boolean), remainingOpened: [],
+            }] }), stderr: "" };
+          }
+          break;
+        case "push":
+          return { stdout: '{"ok":true,"data":[]}', stderr: "" };
+      }
+      throw new Error(`unexpected command: ${args.slice(0, 3).join(" ")}`);
+    };
+
+    assert.deepEqual(
+      { result: await new SodaBackend(runner).publish("/repo", paths, "msg"), calls },
+      { result: { committedPaths: paths, pushed: true }, calls: ["status", "schema", "submit", "push"] },
+    );
+  });
+
+  describe("SodaBackend native inspection", () => {
+    it("checks both ends of a rename using one live literal history query", async () => {
+      const source = "skills/[old].md";
+      const destination = "skills/[new].md";
+      const head = "a".repeat(40);
+      const base = "b".repeat(40);
+      const calls: string[] = [];
+      const backend = new SodaBackend(async (args, _cwd, input) => {
+        calls.push(args[0]);
+        const responses: Record<string, unknown> = {
+          schema: { commands: [{ path: ["submit"], input: {
+            flags: ["-f", "-0", "-o", "-p", "-s", "-e", "-b"].map((name) => ({ name })),
+          } }] },
+          status: { ok: true, data: { summary: { initialized: true, remote: "origin", remoteBranch: "main" } } },
+          history: { ok: true, data: { head, base, fullHistory: true, remote: "origin", remoteBranch: "main",
+            pushEndpoint: "publish.git", commits: [{ files: [
+              { path: destination, oldPath: source, status: "renamed", sha256: "wrong-version" },
+            ] }],
+          } },
+        };
+        if (args[0] === "history") {
+          assert.deepEqual({ args, input }, {
+            args: ["history", "-o", "-b", "origin/main", "-f", "-", "-0"], input: `${source}\0${destination}`,
+          });
+        }
+        return { stdout: JSON.stringify(responses[args[0]]), stderr: "" };
+      });
+
+      const outcome = await backend.checkUnapprovedOutgoingPaths("/repo", [
+        { path: source, expectedHash: null }, { path: destination, expectedHash: "approved-version" },
+      ]);
+      assert.deepEqual(
+        { paths: outcome.unapprovedPaths, tip: outcome.verifiedTarget?.destinationTipSha, calls },
+        { paths: new Set([destination]), tip: base, calls: ["status", "schema", "history"] },
+      );
+    });
+
+    it("confirms a clean deletion only when the explicit push tip also lacks the path", async () => {
+      const calls: string[] = [];
+      const backend = new SodaBackend(async (args, _cwd, input) => {
+        calls.push(args[0]);
+        const responses: Record<string, unknown> = {
+          schema: { commands: [{ path: ["submit"], input: {
+            flags: ["-f", "-0", "-o", "-p", "-s", "-e", "-b"].map((name) => ({ name })),
+          } }] },
+          status: { ok: true, data: { summary: { initialized: true, remote: "origin", remoteBranch: "main" }, files: [] } },
+          push: { ok: true, data: [{ status: "preview", ahead: 0, remoteTip: "live", upstream: "origin/main" }] },
+          files: { ok: true, data: [false, true, null].map((remoteExists, index) => ({
+            path: ["deleted", "remote-only", "unknown"][index], remoteExists,
+            tracked: false, opened: false, ignored: false, matchesRemoteTip: false,
+          })) },
+        };
+        if (args[0] === "files") {
+          assert.deepEqual({ args, input }, {
+            args: ["files", "-s", "-r", "live", "-b", "origin/main", "-f", "-", "-0"],
+            input: "deleted\0remote-only\0unknown",
+          });
+        }
+        return { stdout: JSON.stringify(responses[args[0]]), stderr: "" };
+      });
+
+      assert.deepEqual(
+        { published: await backend.getPublishedPaths("/repo", ["deleted", "remote-only", "unknown"]), calls },
+        { published: new Set(["deleted"]), calls: ["status", "schema", "push", "files"] },
+      );
+    });
+
+    it("blocks an unapproved intermediate version but accepts the CRLF hash of an approved blob", async () => {
+      const bare = join(TMP, "bare");
+      const repo = join(TMP, "repo");
+      initBareRepo(bare);
+      cloneRepo(bare, repo);
+      const backend = new SodaBackend(async (args) => {
+        const responses: Record<string, unknown> = {
+          schema: { commands: [{ path: ["submit"], input: { flags: ["-f", "-0", "-o"].map((name) => ({ name })) } }] },
+          status: { ok: true, data: { summary: { initialized: true, remote: "origin", remoteBranch: "main" } } },
+          push: { ok: true, data: [{ status: "preview", ahead: 2, commit: "head", remoteTip: "live", upstream: "origin/main" }] },
+          history: { ok: true, data: { head: "head", base: "live", fullHistory: true, remote: "origin", remoteBranch: "main", commits: [
+            { files: [
+              { path: "blocked", sha256: "wrong" },
+              { path: "approved", sha256: "lf", crlfSha256: "crlf" },
+              { path: "unreadable", status: "typechange", sha256: null },
+            ] },
+            { files: [{ path: "blocked", sha256: "right" }] },
+          ] } },
+        };
+        return { stdout: JSON.stringify(responses[args[0]]), stderr: "" };
+      });
+
+      const outcome = await backend.checkUnapprovedOutgoingPaths(repo, [
+        { path: "blocked", expectedHash: "right" }, { path: "approved", expectedHash: "crlf" },
+        { path: "unreadable", expectedHash: null },
+      ]);
+      assert.deepEqual(
+        { paths: outcome.unapprovedPaths, tip: outcome.verifiedTarget?.destinationTipSha },
+        { paths: new Set(["blocked", "unreadable"]), tip: "live" },
+      );
+    });
+
+    it("uses the bound live tip to verify clean tracked paths in one literal batch", async () => {
+      const bare = join(TMP, "bare");
+      const repo = join(TMP, "repo");
+      initBareRepo(bare);
+      cloneRepo(bare, repo);
+      const calls: string[] = [];
+      const backend = new SodaBackend(async (args, _cwd, input) => {
+        calls.push(args[0]);
+        switch (args[0]) {
+          case "schema":
+            return { stdout: '{"commands":[{"path":["submit"],"input":{"flags":[{"name":"-f"},{"name":"-0"},{"name":"-o"}]}}]}', stderr: "" };
+          case "status":
+            return { stdout: '{"ok":true,"data":{"summary":{"initialized":true,"remote":"origin","remoteBranch":"main"},"files":[]}}', stderr: "" };
+          case "push":
+            return { stdout: '{"ok":true,"data":[{"status":"preview","ahead":0,"remoteTip":"live","upstream":"origin/main"}]}', stderr: "" };
+          case "files":
+            if (args.includes("live") && input === "skills/[literal].md\0dirty.md") {
+              return { stdout: JSON.stringify({ ok: true, data: [
+                { path: "skills/[literal].md", tracked: true, opened: false, ignored: false, matchesRemoteTip: true },
+                { path: "dirty.md", tracked: true, opened: true, ignored: false, matchesRemoteTip: true },
+              ] }), stderr: "" };
+            }
+        }
+        throw new Error(`unexpected command: ${args.join(" ")}`);
+      });
+
+      assert.deepEqual(
+        { published: await backend.getPublishedPaths(repo, ["skills/[literal].md", "dirty.md"]), calls },
+        { published: new Set(["skills/[literal].md"]), calls: ["status", "schema", "push", "files"] },
+      );
+    });
+  });
+
   it("runs the normal publish flow with the requested paths", async () => {
     const calls: string[][] = [];
     const runner = createMockRunner([

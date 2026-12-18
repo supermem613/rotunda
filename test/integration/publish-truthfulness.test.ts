@@ -16,6 +16,19 @@ function isSodaAvailable(): boolean {
   return probe.status === 0;
 }
 
+function hasSodaGuardedSubmit(): boolean {
+  const probe = spawn.sync("sd", ["schema", "submit"], { encoding: "utf-8" });
+  if (probe.status !== 0) {
+    return false;
+  }
+  const schema = JSON.parse(probe.stdout) as { commands: Array<{
+    path: string[];
+    input: { flags: Array<{ name: string }> };
+  }> };
+  return schema.commands.some((command) => command.path.join(" ") === "submit" &&
+    command.input.flags.some((flag) => flag.name === "-s"));
+}
+
 function runSoda(args: string[], cwd: string): string {
   const res = spawn.sync("sd", args, { cwd, encoding: "utf-8" });
   if (res.status !== 0) {
@@ -168,6 +181,7 @@ describe("publish failure truthfulness", () => {
       writeFileSync(join(local, "design", "system.md"), moveBody);
       rmSync(join(local, "design-system.md"));
       writeFileSync(join(dotfiles, "unrelated.md"), "unrelated v2\n");
+      runSoda(["assign", "-c", "user-wip", "unrelated.md"], dotfiles);
 
       const syncRes = runCliWithStatus(["sync", "-y"], dotfiles);
       assert.equal(syncRes.status, 0, `Soda sync failed:\n${syncRes.output}`);
@@ -176,13 +190,13 @@ describe("publish failure truthfulness", () => {
 
       const status = JSON.parse(runSoda(["status"], dotfiles)) as {
         ok: boolean;
-        data: { files: Array<{ path: string; action: string }> };
+        data: { files: Array<{ path: string; cl: string }> };
       };
       assert.equal(status.ok, true);
       assert.deepEqual(
-        status.data.files.map((f) => f.path.toLowerCase()),
-        ["unrelated.md"],
-        `Expected only unrelated.md left opened, got: ${JSON.stringify(status.data.files)}`,
+        status.data.files.map((f) => `${f.cl}:${f.path.toLowerCase()}`),
+        ["user-wip:unrelated.md"],
+        `Expected unrelated.md to stay in user-wip, got: ${JSON.stringify(status.data.files)}`,
       );
 
       execFileSync("git", ["clone", bare, verifyClone]);
@@ -1023,6 +1037,7 @@ describe("publish failure truthfulness", () => {
       execFileSync("git", ["remote", "add", "origin", publicBare], { cwd: dotfiles });
 
       writeFileSync(join(dotfiles, "config", "a.txt"), "v1\n");
+      writeFileSync(join(dotfiles, "config", "rename-source.txt"), "unique rename bytes\n");
       execFileSync("git", ["add", "."], { cwd: dotfiles });
       execFileSync("git", ["commit", "-m", "init"], { cwd: dotfiles });
       execFileSync("git", ["push", "-u", "private", "main"], { cwd: dotfiles });
@@ -1057,6 +1072,32 @@ describe("publish failure truthfulness", () => {
         published.has("config/a.txt"),
         false,
         "SodaBackend must not treat config/a.txt as published when Soda's bound remote (origin/main) is behind HEAD",
+      );
+
+      execFileSync("git", ["remote", "set-url", "--push", "origin", publicBare], { cwd: dotfiles });
+      execFileSync("git", ["remote", "set-url", "origin", privateBare], { cwd: dotfiles });
+      assert.deepEqual(
+        await backend.getUnapprovedOutgoingPaths(dotfiles, [{ path: "config/a.txt", expectedHash: hashContent("v2\n") }]),
+        new Set(["config/a.txt"]),
+        "A fetch URL that already contains the commit must not hide unapproved history at the push URL",
+      );
+
+      execFileSync("git", ["remote", "set-url", "origin", publicBare], { cwd: dotfiles });
+      runSoda(["move", "config/rename-source.txt", "config/rename-destination.txt"], dotfiles);
+      runSoda(["submit", "-d", "move approved file away"], dotfiles);
+      assert.deepEqual(
+        await backend.getUnapprovedOutgoingPaths(dotfiles, [
+          { path: "config/rename-source.txt", expectedHash: hashContent("unique rename bytes\n") },
+        ]),
+        new Set(["config/rename-source.txt"]),
+        "The source deletion of an outgoing rename must be checked",
+      );
+      runSoda(["push"], dotfiles);
+      execFileSync("git", ["remote", "set-url", "origin", privateBare], { cwd: dotfiles });
+      assert.deepEqual(
+        await backend.getPublishedPaths(dotfiles, ["config/rename-source.txt", "config/rename-destination.txt"]),
+        new Set(["config/rename-source.txt", "config/rename-destination.txt"]),
+        "Recovery must reconcile the rename against the push URL, not the fetch URL that still has the source",
       );
     } finally {
       rmSync(sodaDivTmp, { recursive: true, force: true });
@@ -1324,8 +1365,8 @@ describe("publish failure truthfulness", () => {
     }
   });
 
-  it("Soda submit path refuses to push and retains journal when a local commit lands during assign or after submit", { skip: !isSodaAvailable() }, async () => {
-    for (const phase of ["during-assign", "after-submit"] as const) {
+  it("Soda submit path refuses to push and retains journal when a local commit lands before or after submit", { skip: !isSodaAvailable() }, async () => {
+    for (const phase of ["before-submit", "after-submit"] as const) {
       const sodaRaceTmp = mkdtempSync(join(tmpdir(), `rotunda-soda-submit-race-${phase}-`));
       try {
         const bare = join(sodaRaceTmp, "bare.git");
@@ -1365,28 +1406,35 @@ describe("publish failure truthfulness", () => {
         await savePendingPublish(dotfiles, pending);
 
         let injected = false;
-        let sawSubmit = false;
+        let rogueHead = "";
         const injectUnverifiedCommit = () => {
           writeFileSync(join(dotfiles, "config", "rogue.txt"), `unverified-${phase}\n`);
           runSoda(["change", "rogue"], dotfiles);
           runSoda(["assign", "-c", "rogue", "config/rogue.txt"], dotfiles);
           runSoda(["submit", "-c", "rogue", "-d", `rogue ${phase}`], dotfiles);
+          rogueHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dotfiles }).toString().trim();
         };
 
-        const racingRunner: SodaRunner = async (args, cwd) => {
-          if (phase === "during-assign" && args[0] === "assign" && !injected) {
+        const racingRunner: SodaRunner = async (args, cwd, input) => {
+          if (phase === "before-submit" && args[0] === "submit" && !injected) {
             injected = true;
             injectUnverifiedCommit();
           }
-          const res = spawn.sync("sd", args, { cwd, encoding: "utf-8" });
+          const res = spawn.sync("sd", args, { cwd, input, encoding: "utf-8" });
           if (res.status !== 0) {
             throw new Error(`sd ${args.join(" ")} failed (${res.status}): ${res.stdout ?? ""} ${res.stderr ?? ""}`);
           }
-          if (args[0] === "submit") {
-            sawSubmit = true;
+          if (phase === "after-submit" && args[0] === "schema" && args[1] === "submit") {
+            // Exercise the 1.19 split publish path, which must keep its post-submit HEAD check.
+            const schema = JSON.parse(res.stdout) as { commands: Array<{
+              input: { flags: Array<{ name: string }> };
+            }> };
+            for (const command of schema.commands) {
+              command.input.flags = command.input.flags.filter((flag) => flag.name !== "-s");
+            }
+            return { stdout: JSON.stringify(schema), stderr: res.stderr ?? "" };
           }
-          if (phase === "after-submit" && sawSubmit && args[0] === "status" && args.length === 1 && !injected) {
-            // Immediately after the post-submit leftover check and before final pre-push verification.
+          if (phase === "after-submit" && args[0] === "submit" && !injected) {
             injected = true;
             injectUnverifiedCommit();
           }
@@ -1410,7 +1458,7 @@ describe("publish failure truthfulness", () => {
             `Soda submit path must exit non-zero when local HEAD moves ${phase}; logs:\n${logs.join("\n")}`,
           );
           assert.ok(
-            logs.some((line) => /HEAD changed|history verification/i.test(line)),
+            logs.some((line) => /HEAD changed|source HEAD mismatch/i.test(line)),
             `Expected HEAD-changed verification failure (${phase}), got:\n${logs.join("\n")}`,
           );
           const remoteTipAfter = execFileSync("git", [`--git-dir=${bare}`, "rev-parse", "refs/heads/main"]).toString().trim();
@@ -1423,6 +1471,10 @@ describe("publish failure truthfulness", () => {
             await loadPendingPublish(dotfiles),
             `pending-publish.json must be retained when push is refused (${phase})`,
           );
+          if (phase === "before-submit" && logs.some((line) => line.includes("source HEAD mismatch"))) {
+            const localTip = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dotfiles }).toString().trim();
+            assert.equal(localTip, rogueHead, "Guarded submit must leave the approved edit uncommitted on a stale parent");
+          }
         } finally {
           process.exitCode = prevExitCode;
         }
@@ -1432,7 +1484,7 @@ describe("publish failure truthfulness", () => {
     }
   });
 
-  it("Soda push atomically rejects via sd push -e/-b when remote is rewound right before sd push executes", { skip: !isSodaAvailable() }, async () => {
+  it("Soda rejects the destination lease when the remote rewinds just before publication", { skip: !isSodaAvailable() }, async () => {
     const sodaLeaseTmp = mkdtempSync(join(tmpdir(), "rotunda-soda-atomic-lease-"));
     try {
       const bare = join(sodaLeaseTmp, "bare.git");
@@ -1486,17 +1538,17 @@ describe("publish failure truthfulness", () => {
       };
       await savePendingPublish(dotfiles, pending);
 
-      // Rewind the bare remote ONLY when `sd push` itself is invoked — strictly
-      // AFTER SodaBackend's pre-push ls-remote check already succeeded.
+      // Rewind only on the command that would publish, after live verification succeeded.
       let rewoundAtPush = false;
       const capturedPushCalls: string[][] = [];
-      const racingRunner: SodaRunner = async (args, cwd) => {
-        if (args[0] === "push" && !rewoundAtPush) {
+      const racingRunner: SodaRunner = async (args, cwd, input) => {
+        const writesRemote = args[0] === "submit" && args.includes("-p") || args[0] === "push" && !args.includes("-n");
+        if (writesRemote && !rewoundAtPush) {
           rewoundAtPush = true;
           capturedPushCalls.push([...args]);
           execFileSync("git", [`--git-dir=${bare}`, "update-ref", "refs/heads/main", baseSha]);
         }
-        const res = spawn.sync("sd", args, { cwd, encoding: "utf-8" });
+        const res = spawn.sync("sd", args, { cwd, input, encoding: "utf-8" });
         if (res.status !== 0) {
           throw new Error(`sd ${args.join(" ")} failed (${res.status}): ${res.stdout ?? ""} ${res.stderr ?? ""}`);
         }
@@ -1513,16 +1565,16 @@ describe("publish failure truthfulness", () => {
           log: (line) => logs.push(line),
         });
 
-        assert.equal(rewoundAtPush, true, "Expected harness to rewind remote right at sd push");
+        assert.equal(rewoundAtPush, true, "Expected harness to rewind remote right at publication");
         const pushArgs = capturedPushCalls[0] ?? [];
         assert.ok(
           pushArgs.includes("-e") && pushArgs.includes("-b"),
-          `Expected sd push to include -e and -b flags, got: ${JSON.stringify(pushArgs)}`,
+          `Expected the publishing command to include -e and -b flags, got: ${JSON.stringify(pushArgs)}`,
         );
         assert.equal(
           process.exitCode,
           1,
-          `sd push -e/-b must fail non-zero when remote was rewound at push time; logs:\n${logs.join("\n")}`,
+          `The lease must fail when the remote rewinds at publication; logs:\n${logs.join("\n")}`,
         );
         const remoteTipAfter = execFileSync("git", [`--git-dir=${bare}`, "rev-parse", "refs/heads/main"]).toString().trim();
         assert.equal(
@@ -1539,6 +1591,89 @@ describe("publish failure truthfulness", () => {
       }
     } finally {
       rmSync(sodaLeaseTmp, { recursive: true, force: true });
+    }
+  });
+
+  it("Soda retains the journal after a local commit fails to publish and retries without resubmitting", {
+    skip: !hasSodaGuardedSubmit(),
+  }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "rotunda-soda-partial-"));
+    const bare = join(root, "origin.git");
+    const dotfiles = join(root, "dotfiles");
+    const writer = join(root, "writer");
+    const previousExitCode = process.exitCode;
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync("git", args, { cwd, encoding: "utf-8" }).trim();
+    const remote = (...args: string[]) => git(root, `--git-dir=${bare}`, ...args);
+    try {
+      git(root, "init", "--bare", "-b", "main", bare);
+      for (const [repo, path] of [[dotfiles, "approved.txt"], [writer, "remote-only.txt"]]) {
+        git(root, "clone", bare, repo);
+        git(repo, "config", "user.email", "test@rotunda.dev");
+        git(repo, "config", "user.name", "Test");
+        writeFileSync(join(repo, path), "seed\n");
+        git(repo, "add", path);
+        git(repo, "commit", "-m", "seed");
+        git(repo, "push", "-u", "origin", "main");
+      }
+      const base = git(dotfiles, "rev-parse", "HEAD");
+      const remoteTip = remote("rev-parse", "main");
+      runSoda(["init"], dotfiles);
+      runSoda(["stream", "bind", "origin/main"], dotfiles);
+      writeFileSync(join(dotfiles, "approved.txt"), "approved\n");
+      const pending = {
+        message: "sync: approved",
+        entries: [{
+          path: "approved.txt",
+          stateKey: "approved.txt",
+          expectedHash: hashContent("approved\n"),
+          fileState: { hash: hashContent("approved\n"), size: 9, syncedAt: new Date().toISOString() },
+        }],
+      };
+      await savePendingPublish(dotfiles, pending);
+      const logs: string[] = [];
+      const report = { commandLabel: "rotunda sync", failureMessage: "publish failed", log: (line: string) => logs.push(line) };
+      process.exitCode = 0;
+      await retryPendingPublish(new SodaBackend(), dotfiles, pending, report);
+      const localCommit = git(dotfiles, "rev-parse", "HEAD");
+      assert.deepEqual({
+        exitCode: process.exitCode,
+        localCommitParent: git(dotfiles, "rev-parse", "HEAD^"),
+        localCommitBytes: git(dotfiles, "show", "HEAD:approved.txt"),
+        remoteTipAfter: remote("rev-parse", "main"),
+        receiptReported: logs.some((line) => line.includes(`created local commit ${localCommit} but did not confirm publication`)),
+        journalRetained: Boolean(await loadPendingPublish(dotfiles)),
+      }, {
+        exitCode: 1, localCommitParent: base, localCommitBytes: "approved",
+        remoteTipAfter: remoteTip, receiptReported: true, journalRetained: true,
+      });
+
+      remote("update-ref", "refs/heads/main", base);
+      const calls: string[][] = [];
+      const runner: SodaRunner = async (args, cwd, input) => {
+        if ((args[0] === "push" && !args.includes("-n")) || args[0] === "submit") {
+          calls.push(args);
+        }
+        const res = spawn.sync("sd", args, { cwd, input, encoding: "utf-8" });
+        if (res.status !== 0) {
+          throw new Error(res.stdout || res.stderr);
+        }
+        return { stdout: res.stdout, stderr: res.stderr };
+      };
+      process.exitCode = 0;
+      await retryPendingPublish(new SodaBackend(runner), dotfiles, await loadPendingPublish(dotfiles), report);
+      assert.deepEqual({
+        exitCode: process.exitCode,
+        remoteTipAfter: remote("rev-parse", "main"),
+        calls,
+        journal: await loadPendingPublish(dotfiles),
+      }, {
+        exitCode: 0, remoteTipAfter: localCommit,
+        calls: [["push", "-b", "origin/main", "-e", base, "-s", localCommit]], journal: null,
+      });
+    } finally {
+      process.exitCode = previousExitCode;
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
