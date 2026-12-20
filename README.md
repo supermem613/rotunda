@@ -456,7 +456,7 @@ Rotunda uses Git by default. For [Soda](https://github.com/supermem613/soda)-man
 
 ### Prerequisites
 
-- **Node.js** ≥ 22.0.0
+- **Node.js** ≥ 26.0.0
 - **Git** (for committing synced changes)
 - **GitHub Copilot** access (for LLM-assisted review — optional)
 
