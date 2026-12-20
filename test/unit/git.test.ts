@@ -29,6 +29,10 @@ const TMP = join(tmpdir(), "rotunda-git-test");
 function initGitRepo(dir: string): void {
   mkdirSync(dir, { recursive: true });
   execFileSync("git", ["init"], { cwd: dir });
+}
+
+function initGitRepoWithUser(dir: string): void {
+  initGitRepo(dir);
   execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
   execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: dir });
 }
@@ -120,9 +124,7 @@ describe("gitPull", () => {
   const CLONE_A = join(TMP, "clone-a");
   const CLONE_B = join(TMP, "clone-b");
 
-  beforeEach(() => {
-    rmSync(TMP, { recursive: true, force: true });
-
+  function initClones(): void {
     // Create bare remote with an initial commit
     initBareRepo(BARE);
     cloneRepo(BARE, CLONE_A);
@@ -133,16 +135,20 @@ describe("gitPull", () => {
 
     // Clone B is the test subject
     cloneRepo(BARE, CLONE_B);
-  });
+  }
+
+  beforeEach(cleanup);
 
   afterEach(cleanup);
 
   it("returns false when already up to date", async () => {
+    initClones();
     const result = await gitPull(CLONE_B);
     assert.equal(result, false);
   });
 
   it("returns true when new changes are pulled", async () => {
+    initClones();
     // Push a new commit from clone A
     writeFileSync(join(CLONE_A, "new-file.txt"), "hello");
     execFileSync("git", ["add", "."], { cwd: CLONE_A });
@@ -158,6 +164,7 @@ describe("gitPull", () => {
   });
 
   it("throws when history has diverged (ff-only fails)", async () => {
+    initClones();
     // Create divergent commits in both clones
     writeFileSync(join(CLONE_A, "file.txt"), "from A");
     execFileSync("git", ["add", "."], { cwd: CLONE_A });
@@ -173,7 +180,7 @@ describe("gitPull", () => {
 
   it("throws when there is no remote configured", async () => {
     const standalone = join(TMP, "standalone");
-    initGitRepo(standalone);
+    initGitRepoWithUser(standalone);
     writeFileSync(join(standalone, "file.txt"), "x");
     execFileSync("git", ["add", "."], { cwd: standalone });
     execFileSync("git", ["commit", "-m", "init"], { cwd: standalone });
@@ -204,7 +211,7 @@ describe("gitStatus", () => {
 
   beforeEach(() => {
     rmSync(TMP, { recursive: true, force: true });
-    initGitRepo(REPO);
+    initGitRepoWithUser(REPO);
     writeFileSync(join(REPO, "tracked.txt"), "original");
     execFileSync("git", ["add", "."], { cwd: REPO });
     execFileSync("git", ["commit", "-m", "init"], { cwd: REPO });
@@ -237,17 +244,19 @@ describe("gitStatus", () => {
 describe("gitCommitAndPush", () => {
   const REPO = join(TMP, "commit-repo");
 
-  beforeEach(() => {
-    rmSync(TMP, { recursive: true, force: true });
-    initGitRepo(REPO);
+  function initCommitRepo(): void {
+    initGitRepoWithUser(REPO);
     writeFileSync(join(REPO, "init.txt"), "seed");
     execFileSync("git", ["add", "."], { cwd: REPO });
     execFileSync("git", ["commit", "-m", "seed"], { cwd: REPO });
-  });
+  }
+
+  beforeEach(cleanup);
 
   afterEach(cleanup);
 
   it("stages and commits specified files", async () => {
+    initCommitRepo();
     writeFileSync(join(REPO, "a.txt"), "aaa");
     writeFileSync(join(REPO, "b.txt"), "bbb");
 
@@ -263,6 +272,7 @@ describe("gitCommitAndPush", () => {
   });
 
   it("only stages specified paths, not other dirty files", async () => {
+    initCommitRepo();
     writeFileSync(join(REPO, "staged.txt"), "yes");
     writeFileSync(join(REPO, "unstaged.txt"), "no");
 
@@ -280,6 +290,7 @@ describe("gitCommitAndPush", () => {
   });
 
   it("recovers from CRLF-safe staging errors with one-off git config only", async () => {
+    initCommitRepo();
     execFileSync("git", ["config", "--local", "core.autocrlf", "true"], { cwd: REPO });
     execFileSync("git", ["config", "--local", "core.safecrlf", "true"], { cwd: REPO });
     writeFileSync(join(REPO, "lf-only.txt"), "one\ntwo\n");
@@ -299,6 +310,7 @@ describe("gitCommitAndPush", () => {
   });
 
   it("scopes commit to requested paths and leaves unrelated staged files staged", async () => {
+    initCommitRepo();
     writeFileSync(join(REPO, "unrelated.txt"), "user staged work\n");
     execFileSync("git", ["add", "unrelated.txt"], { cwd: REPO });
     writeFileSync(join(REPO, "managed.txt"), "rotunda work\n");
@@ -318,6 +330,7 @@ describe("gitCommitAndPush", () => {
   });
 
   it("does not treat a missing upstream as a push no-op on retry", async () => {
+    initCommitRepo();
     writeFileSync(join(REPO, "local-only.txt"), "v1\n");
 
     await assert.rejects(
@@ -331,6 +344,7 @@ describe("gitCommitAndPush", () => {
   });
 
   it("commits both paths of a rename without leaving the deleted source staged", async () => {
+    initCommitRepo();
     const content = "line 1\nline 2\nline 3\nline 4\nline 5\n";
     writeFileSync(join(REPO, "old-name.txt"), content);
     execFileSync("git", ["add", "old-name.txt"], { cwd: REPO });
@@ -351,6 +365,7 @@ describe("gitCommitAndPush", () => {
   });
 
   it("uses literal pathspecs so bracket filenames like [a].md do not commit an unrelated staged a.md", async () => {
+    initCommitRepo();
     writeFileSync(join(REPO, "a.md"), "unrelated v1\n");
     writeFileSync(join(REPO, "[a].md"), "bracket v1\n");
     execFileSync("git", ["--literal-pathspecs", "add", "--", "a.md", "[a].md"], { cwd: REPO });
@@ -880,29 +895,30 @@ describe("gitCommitAndPush", () => {
 describe("isPathIgnored", () => {
   const REPO = join(TMP, "ignore-repo");
 
-  beforeEach(() => {
-    rmSync(TMP, { recursive: true, force: true });
-    initGitRepo(REPO);
-  });
+  beforeEach(cleanup);
 
   afterEach(cleanup);
 
   it("returns true for a path ignored by .gitignore", async () => {
+    initGitRepo(REPO);
     writeFileSync(join(REPO, ".gitignore"), ".rotunda/\n");
     assert.equal(await isPathIgnored(".rotunda/state.json", REPO), true);
   });
 
   it("returns true for a directory pattern when probing a child file", async () => {
+    initGitRepo(REPO);
     writeFileSync(join(REPO, ".gitignore"), "build/\n");
     assert.equal(await isPathIgnored("build/output.js", REPO), true);
   });
 
   it("returns false for a path not matched by any ignore rule", async () => {
+    initGitRepo(REPO);
     writeFileSync(join(REPO, ".gitignore"), "node_modules/\n");
     assert.equal(await isPathIgnored("src/index.ts", REPO), false);
   });
 
   it("returns false when .gitignore is empty/absent", async () => {
+    initGitRepo(REPO);
     assert.equal(await isPathIgnored(".rotunda/state.json", REPO), false);
   });
 
@@ -917,6 +933,7 @@ describe("isPathIgnored", () => {
   });
 
   it("respects negation patterns", async () => {
+    initGitRepo(REPO);
     // Note: gitignore can only negate files/dirs whose PARENT is not ignored.
     // Use file glob (not dir) so negation actually applies.
     writeFileSync(join(REPO, ".gitignore"), "*.log\n!keep.log\n");
