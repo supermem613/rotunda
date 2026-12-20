@@ -16,7 +16,7 @@ import {
 import { loadState } from "../core/state.js";
 import { isGitRepo } from "../utils/git.js";
 import { withLock } from "../utils/lock.js";
-import { resolveBackend } from "../utils/vcs.js";
+import { resolveBackend, type PublishApproval } from "../utils/vcs.js";
 import { publishAndReport } from "./publish-report.js";
 
 type PromptSession = {
@@ -230,8 +230,15 @@ export async function runIncludeLifecycleCommand(
 
         let publishOk = true;
         if (result.gitPaths.length > 0 && await isGitRepo(cwd)) {
+          const approvals: PublishApproval[] = [
+            { path: "rotunda.json", expectedHash: result.manifestHash },
+            ...plan.repoCopies.filter(entry => entry.status !== "already-synced")
+              .map(entry => ({ path: entry.repoPath, expectedHash: entry.hash })),
+            ...plan.repoDeletes.map(entry => ({ path: entry.repoPath, expectedHash: null })),
+          ];
           publishOk = await publishAndReport(backend, cwd, result.gitPaths, plan.commitMessage, {
             failureMessage: "Changes applied but commit/push did not finish. Commit or push manually.",
+            approvals,
           });
         }
 

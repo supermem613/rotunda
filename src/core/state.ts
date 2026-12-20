@@ -210,11 +210,14 @@ export async function buildPendingPublishEntries(
   repoPath: string,
   repoPaths: string[],
   nextState: SyncState,
+  plannedEntries: readonly PendingPublishEntry[] = [],
 ): Promise<PendingPublishEntry[]> {
   const unique = [...new Set(repoPaths.map(normalizePendingPath))];
+  const plannedByPath = new Map(plannedEntries.map(entry => [normalizePendingPath(entry.path), entry]));
   const entries: PendingPublishEntry[] = [];
   for (const path of unique) {
-    const expectedHash = await hashRepoFileOrNull(repoPath, path);
+    const planned = plannedByPath.get(path);
+    const expectedHash = planned ? planned.expectedHash : await hashRepoFileOrNull(repoPath, path);
     const fileState = nextState.files[path] ?? null;
     entries.push({
       path,

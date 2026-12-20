@@ -202,7 +202,26 @@ export interface VerifiedPushTarget {
   destinationTipSha: string | null;
   /** Local HEAD commit SHA inspected during verification, used to keep check and push bound to one commit. */
   verifiedHeadSha?: string | null;
+  /** Opaque identity from live Soda inspection, when the installed version supports endpoint leases. */
+  pushEndpointId?: string;
   outgoingRangeArgs: string[];
+}
+
+export async function hasSharedGitRemoteUrl(cwd: string, remote: string): Promise<boolean> {
+  try {
+    const fetchUrls: string[] = [];
+    const pushUrls: string[] = [];
+    const { stdout } = await git(["remote", "-v"], cwd);
+    for (const line of stdout.split(/\r?\n/)) {
+      const match = /^([^\t]+)\t(.+) \((fetch|push)\)$/.exec(line);
+      if (match?.[1] === remote) {
+        (match[3] === "fetch" ? fetchUrls : pushUrls).push(match[2]);
+      }
+    }
+    return fetchUrls.length === 1 && pushUrls.length === 1 && fetchUrls[0] === pushUrls[0];
+  } catch {
+    return false;
+  }
 }
 
 async function resolveHeadCommitSha(cwd: string): Promise<string | null> {

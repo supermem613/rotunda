@@ -279,13 +279,19 @@ The optional `vcs` field selects how rotunda commits and pushes changes. It trav
 | Value    | Behavior |
 |----------|----------|
 | `"git"` (default) | Stage the changed paths, commit, and push with git. Used when `vcs` is absent. |
-| `"soda"` | For [soda](https://github.com/supermem613/soda)-managed repos. Rotunda isolates only its changed paths into a dedicated soda changelist named `rotunda`, submits that changelist, and pushes with `sd`. The rest of your working set is never swept into the commit. |
+| `"soda"` | For [Soda](https://github.com/supermem613/soda)-managed repos. Soda 1.22 pins the inspected push endpoint, tip, and source. It can submit selected default-changelist paths, including case-only moves, and push the resulting commit in one call. Soda 1.20 needs a separate worktree check for case-only moves. Soda 1.19 submits and pushes separately. |
 
-**Large path sets (Windows):** soda publish moves opened paths with `sd assign -c rotunda <paths...>`. On Windows, a single oversized assign spawn fails with `The command line is too long.` below the CreateProcess 8191 ceiling (measured fail floor joinedLen ~7748 / ~7868 on 2026-08-07). Rotunda batches assign under the exported `SODA_ASSIGN_ARGV_JOIN_BUDGET` (6000 join chars) and still uses one `change` / one `submit` / one `push` for the whole publish.
+**Large path sets:** Rotunda passes literal paths over standard input, so Windows command-line limits do not split the submit. Older Soda versions use the `rotunda` changelist and split large path lists into `sd assign` batches.
 
 **Auto-detection:** `rotunda bind` runs a soda preflight against the target repo. If the repo is soda-managed, bind writes `"vcs": "soda"` into `rotunda.json` for you, so you normally never set this field by hand.
 
-**Reads stay on git:** status and diff use plain git regardless of backend, because soda leaves the working tree as a normal git checkout. Pull uses the selected backend (`sd pull` for soda, `git pull` for git) so soda's stream state stays consistent.
+**Approval:** With Soda 1.24 or later, Rotunda previews the exact paths, checks ownership and approved bytes or deletions, then submits and pushes with the preview token. Soda rejects a changed candidate before it commits. The guarded preview requires a publication binding. Soda 1.24 also requires a local HEAD. With Soda 1.25, Rotunda can publish the first commit if both local HEAD and the destination branch are absent.
+
+**Recovery:** With Soda 1.23 and later, Rotunda checks the bound destination and reads filtered outgoing history once, whether the branch exists or not. It checks for pending changelist owners in a scoped file batch, without listing every opened file. Soda 1.24 requires the binding in the file call itself. Soda 1.25 does the same for history and lets Rotunda check both history and file status in one call for mixed retries. The checks use the live push endpoint, even when the fetch URL differs. Outgoing history checks both ends of a rename and excludes history published on other branches when the destination branch is new. A push-only retry pins the endpoint, local HEAD, and destination tip from the recovery check.
+
+**HTTP redirects:** Soda 1.25 offers an opt-in `soda.noRedirects=true` Git setting. It blocks HTTP(S) redirects during publication. It uses public trust roots without native credential callbacks, so leave it off unless your remote supports this mode.
+
+**Reads:** Status and diff use Git. Pull uses the selected backend (`sd pull` for Soda).
 
 **Self-update:** `rotunda update` detects at runtime whether its own install repo is soda-managed and pulls with `sd` when it is, otherwise git. The install repo has no `rotunda.json`, so this is decided by probing soda directly rather than by the manifest `vcs` field.
 

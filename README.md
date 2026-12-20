@@ -448,7 +448,7 @@ Full field reference, default config, and machine overrides documentation: [docs
 
 ### VCS backend (git or soda)
 
-Rotunda's write path (commit + push) is backend-driven. By default it uses git. For [soda](https://github.com/supermem613/soda)-managed repos, set `"vcs": "soda"` in `rotunda.json` (or just run `rotunda bind`, which auto-detects it) and rotunda publishes its changes through a dedicated `rotunda` soda changelist instead of raw git. Reads (status, diff, pull) stay on git. See [docs/manifest.md](docs/manifest.md#vcs-backend).
+Rotunda uses Git by default. For [Soda](https://github.com/supermem613/soda)-managed repos, set `"vcs": "soda"` in `rotunda.json` or run `rotunda bind` to detect it. Soda 1.22 pins the push endpoint and verifies exact case-only moves during combined submit and push. Rotunda also supports older Soda versions. See [docs/manifest.md](docs/manifest.md#vcs-backend).
 
 ---
 
@@ -456,7 +456,7 @@ Rotunda's write path (commit + push) is backend-driven. By default it uses git. 
 
 ### Prerequisites
 
-- **Node.js** ≥ 22.0.0
+- **Node.js** ≥ 26.0.0
 - **Git** (for committing synced changes)
 - **GitHub Copilot** access (for LLM-assisted review — optional)
 

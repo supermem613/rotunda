@@ -1,7 +1,7 @@
 import chalk from "chalk";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
-import type { VcsBackend } from "../utils/vcs.js";
+import type { PublishApproval, VcsBackend } from "../utils/vcs.js";
 import type {
   Manifest,
   PendingPublish,
@@ -33,6 +33,7 @@ export interface PublishReportOptions {
   skipPendingDriftGuard?: boolean;
   /** Verified destination snapshot from outgoing-history check so push enforces the same tip. */
   verifiedTarget?: VerifiedPushTarget;
+  approvals?: readonly PublishApproval[];
 }
 
 export async function publishAndReport(
@@ -73,9 +74,11 @@ export async function publishAndReport(
   }
 
   try {
-    const result = options.verifiedTarget
-      ? await backend.publish(cwd, paths, commitMsg, options.verifiedTarget)
-      : await backend.publish(cwd, paths, commitMsg);
+    const result = backend.publishApproved && options.approvals
+      ? await backend.publishApproved(cwd, options.approvals, commitMsg, options.verifiedTarget)
+      : options.verifiedTarget
+        ? await backend.publish(cwd, paths, commitMsg, options.verifiedTarget)
+        : await backend.publish(cwd, paths, commitMsg);
     if (result.committedPaths.length > 0) {
       const count = result.committedPaths.length;
       if (result.pushed) {
@@ -154,22 +157,20 @@ async function reconcileDriftedEntries(
   cwd: string,
   drifted: PendingPublishEntry[],
   manifest?: Manifest,
+  observedPublished?: ReadonlySet<string>,
 ): Promise<ReconcileDriftedResult> {
-  if (drifted.length === 0 || !backend.getPublishedPaths) {
+  if (drifted.length === 0) {
     return { reconciled: [], unresolvedDrifted: drifted, reconciledStateEntries: [] };
   }
 
-  const publishedPaths = await backend.getPublishedPaths(
-    cwd,
-    drifted.map((entry) => entry.path),
-  );
+  const publishedPaths = observedPublished ?? await backend.getPublishedPaths?.(cwd, drifted.map(entry => entry.path));
   const reconciled: PendingPublishEntry[] = [];
   const unresolvedDrifted: PendingPublishEntry[] = [];
   const reconciledStateEntries: PendingPublishEntry[] = [];
   const now = new Date().toISOString();
 
   for (const entry of drifted) {
-    if (!publishedPaths.has(entry.path)) {
+    if (!publishedPaths?.has(entry.path)) {
       unresolvedDrifted.push(entry);
       continue;
     }
@@ -264,7 +265,15 @@ async function checkOutgoingHistory(
   backend: VcsBackend,
   cwd: string,
   entries: ReadonlyArray<PendingPublishEntry>,
-): Promise<{ unapprovedPaths: Set<string>; verifiedTarget?: VerifiedPushTarget }> {
+  diskDrifted: ReadonlyArray<PendingPublishEntry>,
+  publishingFresh = false,
+): Promise<{ unapprovedPaths: Set<string>; verifiedTarget?: VerifiedPushTarget; publishedPaths?: Set<string> }> {
+  if (diskDrifted.length > 0 && (entries.length > 0 || publishingFresh)) {
+    const observed = await backend.inspectPending?.(cwd, entries, diskDrifted.map(entry => entry.path));
+    if (observed) {
+      return { ...observed, verifiedTarget: observed.verifiedTarget ?? undefined };
+    }
+  }
   if (backend.checkUnapprovedOutgoingPaths) {
     const result = await backend.checkUnapprovedOutgoingPaths(cwd, entries);
     return {
@@ -305,10 +314,11 @@ export async function retryPendingPublish(
 
   const log = options.log ?? console.log;
   const { valid: diskValid, drifted: diskDrifted } = await validatePendingPublishEntries(cwd, pending.entries);
-  const { unapprovedPaths: unapprovedOutgoing, verifiedTarget } = await checkOutgoingHistory(
+  const { unapprovedPaths: unapprovedOutgoing, verifiedTarget, publishedPaths } = await checkOutgoingHistory(
     backend,
     cwd,
     diskValid,
+    diskDrifted,
   );
   const valid = diskValid.filter((entry) => !unapprovedOutgoing.has(entry.path));
   const drifted = [
@@ -320,14 +330,11 @@ export async function retryPendingPublish(
     cwd,
     drifted,
     options.manifest,
+    publishedPaths,
   );
-  if (reconciled.length > 0) {
-    reportReconciledPending(
-      reconciled.map((entry) => entry.path),
-      Boolean(options.leadingNewline),
-      log,
-    );
-  }
+  // A mixed observation shares the lease checked by the publish attempt.
+  const reconciliationNeedsPublish = publishedPaths !== undefined &&
+    unresolvedDrifted.length === 0 && valid.length > 0;
   if (unresolvedDrifted.length > 0) {
     reportDriftedPending(
       unresolvedDrifted.map((entry) => entry.path),
@@ -363,6 +370,7 @@ export async function retryPendingPublish(
         log,
         skipPendingDriftGuard: true,
         verifiedTarget,
+        approvals: valid,
       },
     );
     if (publishOk) {
@@ -372,7 +380,7 @@ export async function retryPendingPublish(
       const finalState = applyPendingStateDelta(withEntries, verifiedDeltas);
       await saveState(cwd, finalState);
       await clearPendingPublish(cwd);
-    } else if (reconciled.length > 0) {
+    } else if (!reconciliationNeedsPublish && reconciled.length > 0) {
       if (reconciledStateEntries.length > 0) {
         const currentState = await loadState(cwd);
         await saveState(cwd, applyPendingPublishEntries(currentState, reconciledStateEntries));
@@ -394,6 +402,9 @@ export async function retryPendingPublish(
     await clearPendingPublish(cwd);
   }
 
+  if (reconciled.length > 0 && (!reconciliationNeedsPublish || publishOk)) {
+    reportReconciledPending(reconciled.map((entry) => entry.path), Boolean(options.leadingNewline), log);
+  }
   if (publishOk && unresolvedDrifted.length === 0) {
     log(chalk.green(`  ✓ ${options.commandLabel} complete.`));
   } else {
@@ -408,6 +419,8 @@ export interface PublishTransactionOptions {
   pendingPublish: PendingPublish | null;
   baseState: SyncState;
   newRepoPaths: string[];
+  plannedEntries?: readonly PendingPublishEntry[];
+  repoExists?: boolean;
   nextState: SyncState;
   manifest?: Manifest;
   buildCommitMessage: (totalPathCount: number) => string;
@@ -447,7 +460,7 @@ export async function publishTransactionWithPending(
   options: PublishTransactionOptions,
 ): Promise<void> {
   const log = options.log ?? console.log;
-  const rawFreshEntries = await buildPendingPublishEntries(cwd, options.newRepoPaths, options.nextState);
+  const rawFreshEntries = await buildPendingPublishEntries(cwd, options.newRepoPaths, options.nextState, options.plannedEntries);
   const freshKeys = new Set(rawFreshEntries.map((entry) => entry.stateKey));
   const allPrior = options.pendingPublish?.entries ?? [];
   const priorPending = allPrior.filter((entry) => !freshKeys.has(entry.stateKey));
@@ -458,10 +471,12 @@ export async function publishTransactionWithPending(
   );
 
   const { valid: diskValidPrior, drifted: diskDrifted } = await validatePendingPublishEntries(cwd, priorPending);
-  const { unapprovedPaths: unapprovedOutgoing, verifiedTarget } = await checkOutgoingHistory(
+  const { unapprovedPaths: unapprovedOutgoing, verifiedTarget, publishedPaths } = await checkOutgoingHistory(
     backend,
     cwd,
     [...diskValidPrior, ...supersededPrior],
+    diskDrifted,
+    freshEntries.length > 0,
   );
   const validPrior = diskValidPrior.filter((entry) => !unapprovedOutgoing.has(entry.path));
   const drifted = [
@@ -474,14 +489,8 @@ export async function publishTransactionWithPending(
     cwd,
     drifted,
     options.manifest,
+    publishedPaths,
   );
-  if (reconciled.length > 0) {
-    reportReconciledPending(
-      reconciled.map((entry) => entry.path),
-      Boolean(options.leadingNewline),
-      log,
-    );
-  }
   if (unresolvedDrifted.length > 0) {
     reportDriftedPending(
       unresolvedDrifted.map((entry) => entry.path),
@@ -492,11 +501,13 @@ export async function publishTransactionWithPending(
 
   const entriesToPublish = [...validPrior, ...freshEntries];
   const publishKeys = new Set(entriesToPublish.map((entry) => entry.stateKey));
+  const canPublish = entriesToPublish.length > 0 && (options.repoExists ?? await isGitRepo(cwd));
+  const reconciliationNeedsPublish = publishedPaths !== undefined && canPublish && unresolvedDrifted.length === 0;
   // Prefer freshly approved replacement entries in the journal so once the user
   // clears an unapproved outgoing commit, the next sync publishes the approved
   // working-tree replacement rather than remaining stuck on the stale prior hash.
   const pendingEntriesForJournal = [
-    ...unresolvedDrifted.filter((entry) => !publishKeys.has(entry.stateKey)),
+    ...(reconciliationNeedsPublish ? reconciled : unresolvedDrifted).filter((entry) => !publishKeys.has(entry.stateKey)),
     ...entriesToPublish,
   ];
   const priorStateDeltas = options.pendingPublish?.stateDelta ?? [];
@@ -508,7 +519,7 @@ export async function publishTransactionWithPending(
   );
   let publishOk = true;
 
-  if (entriesToPublish.length > 0 && (await isGitRepo(cwd))) {
+  if (canPublish) {
     const commitMsg = freshEntries.length > 0
       ? options.buildCommitMessage(entriesToPublish.length)
       : options.pendingPublish!.message;
@@ -540,6 +551,7 @@ export async function publishTransactionWithPending(
           log,
           skipPendingDriftGuard: true,
           verifiedTarget,
+          approvals: entriesToPublish,
         },
       );
       if (publishOk) {
@@ -571,6 +583,9 @@ export async function publishTransactionWithPending(
     }
   }
 
+  if (reconciled.length > 0 && (!reconciliationNeedsPublish || publishOk)) {
+    reportReconciledPending(reconciled.map((entry) => entry.path), Boolean(options.leadingNewline), log);
+  }
   if (publishOk && unresolvedDrifted.length === 0) {
     log(chalk.green(`  ✓ ${options.commandLabel} complete.`));
   } else {
@@ -603,7 +618,8 @@ export async function applyAndPublishTransaction(
   cwd: string,
   options: ApplyAndPublishOptions,
 ): Promise<void> {
-  if (options.plannedEntries.length > 0 && (await isGitRepo(cwd))) {
+  const repoExists = options.plannedEntries.length > 0 ? await isGitRepo(cwd) : undefined;
+  if (repoExists) {
     const plannedKeys = new Set(options.plannedEntries.map((entry) => entry.stateKey));
     const priorByKey = new Map((options.pendingPublish?.entries ?? []).map((entry) => [entry.stateKey, entry]));
     const priorEntries = (options.pendingPublish?.entries ?? []).filter(
@@ -632,6 +648,8 @@ export async function applyAndPublishTransaction(
     pendingPublish: options.pendingPublish,
     baseState: options.baseState,
     newRepoPaths,
+    plannedEntries: options.plannedEntries,
+    repoExists,
     nextState,
     manifest: options.manifest,
     buildCommitMessage: options.buildCommitMessage,

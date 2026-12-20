@@ -315,7 +315,7 @@ Files that changed on both sides are not pushed. Rotunda warns you and directs y
 
 **Git integration:**
 
-After copying files, rotunda stages the changed paths and creates a commit with the message `rotunda push — N file(s)`, then pushes it to the remote. The `.rotunda/` state directory is **not** committed — it holds per-machine sync hashes and is gitignored. All three sync commands (`push`, `pull`, `sync`) automatically run `git pull --ff-only` before computing changes to ensure you're working against the latest remote state. The write path (commit + push) uses the backend selected by the manifest `vcs` field. For soda-managed repos (`vcs: "soda"`), rotunda isolates its changed paths into a dedicated `rotunda` changelist and publishes with `sd` instead of raw git. See [Manifest → VCS Backend](manifest.md#vcs-backend).
+After copying files, Rotunda commits the changed paths with the message `rotunda push — N file(s)`, then pushes the commit. The `.rotunda/` state directory is **not** committed — it holds per-machine sync hashes and is gitignored. The `push`, `pull`, and `sync` commands pull through the backend selected by the manifest `vcs` field. With Soda 1.22, Rotunda pins the inspected push endpoint and normally submits and pushes the selected paths in one guarded operation. If the local submit succeeds but the push fails, Rotunda keeps the pending state. On retry it checks the current outgoing history and does not resubmit unchanged files. See [Manifest → VCS Backend](manifest.md#vcs-backend).
 
 ---
 
