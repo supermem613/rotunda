@@ -40,8 +40,6 @@ function runSoda(args: string[], cwd: string): string {
 }
 
 let TMP: string;
-let DOTFILES: string;
-let LOCAL: string;
 let FAKE_HOME: string;
 
 const CLI_ENTRY = join(import.meta.dirname, "..", "..", "src", "cli.ts");
@@ -69,11 +67,9 @@ function runCliWithStatus(args: string[], dotfilesPath: string): { status: numbe
   };
 }
 
-function setupLocalOnlyRepo(): void {
-  TMP = mkdtempSync(join(tmpdir(), "rotunda-publish-truth-"));
-  DOTFILES = join(TMP, "dotfiles");
-  LOCAL = join(TMP, "local");
-  FAKE_HOME = join(TMP, "home");
+function setupLocalOnlyRepo() {
+  const DOTFILES = join(TMP, "dotfiles");
+  const LOCAL = join(TMP, "local");
 
   mkdirSync(join(DOTFILES, "config"), { recursive: true });
   mkdirSync(join(DOTFILES, ".rotunda"), { recursive: true });
@@ -100,10 +96,14 @@ function setupLocalOnlyRepo(): void {
   writeFileSync(join(DOTFILES, "config", "settings.json"), '{"theme":"dark"}');
   execFileSync("git", ["add", "."], { cwd: DOTFILES });
   execFileSync("git", ["commit", "-m", "init"], { cwd: DOTFILES });
+  return { DOTFILES, LOCAL };
 }
 
 describe("publish failure truthfulness", () => {
-  beforeEach(setupLocalOnlyRepo);
+  beforeEach(() => {
+    TMP = mkdtempSync(join(tmpdir(), "rotunda-publish-truth-"));
+    FAKE_HOME = join(TMP, "home");
+  });
   afterEach(() => {
     if (TMP) {
       rmSync(TMP, { recursive: true, force: true });
@@ -111,6 +111,7 @@ describe("publish failure truthfulness", () => {
   });
 
   it("exits non-zero and warns instead of printing Sync complete when publish fails", () => {
+    const { DOTFILES, LOCAL } = setupLocalOnlyRepo();
     writeFileSync(join(LOCAL, "new-local.txt"), "hello\n");
 
     const { status, output } = runCliWithStatus(["sync", "-y"], DOTFILES);
