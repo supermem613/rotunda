@@ -15,6 +15,18 @@ npm run test:unit
 npm run test:integration
 ```
 
+## Test File Concurrency and Isolation
+
+`test/run.mjs` expands the selected test-file glob once and runs independent
+files in separate Node processes with at most
+`min(files.length, availableParallelism(), 8)` workers. TAP output is buffered
+and printed contiguously in discovery order, followed by aggregate counts and
+the failed-file list.
+
+By default, each file gets a fresh temporary `HOME`/`USERPROFILE` that is
+removed after the process closes. Set `ROTUNDA_TEST_REAL_HOME=1` to opt out:
+files share the real home environment and run serially.
+
 ## Test Structure
 
 ```
