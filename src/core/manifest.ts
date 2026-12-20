@@ -7,6 +7,7 @@ import { homedir, hostname } from "node:os";
 import { join, normalize, sep } from "node:path";
 import { z } from "zod";
 import type { Manifest, SyncRoot } from "./types.js";
+import { hashContent } from "../utils/hash.js";
 
 // ── Error ────────────────────────────────────────────────────────────
 export class RotundaError extends Error {
@@ -131,7 +132,7 @@ export function loadManifestDocument(repoPath?: string): ManifestDocument {
 export function saveManifestDocument(
   repoPath: string,
   manifest: ManifestDocument,
-): void {
+): string {
   const filePath = join(repoPath, "rotunda.json");
   const result = ManifestSchema.safeParse(manifest);
   if (!result.success) {
@@ -140,7 +141,9 @@ export function saveManifestDocument(
     );
   }
 
-  writeFileSync(filePath, JSON.stringify(result.data, null, 2) + "\n", "utf-8");
+  const content = JSON.stringify(result.data, null, 2) + "\n";
+  writeFileSync(filePath, content, "utf-8");
+  return hashContent(content);
 }
 
 /**

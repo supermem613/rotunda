@@ -86,7 +86,7 @@ export async function setCommand(
       renderPreview(rootName, changes);
 
       applyChanges(root, options);
-      saveManifestDocument(cwd, doc);
+      const manifestHash = saveManifestDocument(cwd, doc);
       console.log(chalk.green("  ✓") + " Updated rotunda.json");
 
       let publishOk = true;
@@ -94,6 +94,7 @@ export async function setCommand(
         const commitMsg = `rotunda set — ${rootName} (${changes.map((c) => c.field).join(", ")})`;
         publishOk = await publishAndReport(backend, cwd, ["rotunda.json"], commitMsg, {
           failureMessage: "Manifest saved but commit/push did not finish. Commit or push manually.",
+          approvals: [{ path: "rotunda.json", expectedHash: manifestHash }],
         });
       }
 

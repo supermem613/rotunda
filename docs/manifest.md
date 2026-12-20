@@ -285,7 +285,11 @@ The optional `vcs` field selects how rotunda commits and pushes changes. It trav
 
 **Auto-detection:** `rotunda bind` runs a soda preflight against the target repo. If the repo is soda-managed, bind writes `"vcs": "soda"` into `rotunda.json` for you, so you normally never set this field by hand.
 
-**Recovery:** With Soda 1.22, Rotunda checks files and deletions in one batch request against the live push endpoint, even when the fetch URL differs. Outgoing history includes both ends of a rename. For a new branch, Soda excludes history already published on other branches. A push-only retry pins the endpoint, local HEAD, and destination tip from that retry's history check. On older Soda versions, Rotunda keeps the separate checks where needed.
+**Approval:** With Soda 1.24 or later, Rotunda previews the exact paths, checks ownership and approved bytes or deletions, then submits and pushes with the preview token. Soda rejects a changed candidate before it commits. The guarded preview requires a publication binding. Soda 1.24 also requires a local HEAD. With Soda 1.25, Rotunda can publish the first commit if both local HEAD and the destination branch are absent.
+
+**Recovery:** With Soda 1.23 and later, Rotunda checks the bound destination and reads filtered outgoing history once, whether the branch exists or not. It checks for pending changelist owners in a scoped file batch, without listing every opened file. Soda 1.24 requires the binding in the file call itself. Soda 1.25 does the same for history and lets Rotunda check both history and file status in one call for mixed retries. The checks use the live push endpoint, even when the fetch URL differs. Outgoing history checks both ends of a rename and excludes history published on other branches when the destination branch is new. A push-only retry pins the endpoint, local HEAD, and destination tip from the recovery check.
+
+**HTTP redirects:** Soda 1.25 offers an opt-in `soda.noRedirects=true` Git setting. It blocks HTTP(S) redirects during publication. It uses public trust roots without native credential callbacks, so leave it off unless your remote supports this mode.
 
 **Reads:** Status and diff use Git. Pull uses the selected backend (`sd pull` for Soda).
 

@@ -90,6 +90,7 @@ export interface TrackingPlan {
 
 export interface TrackingApplyResult {
   gitPaths: string[];
+  manifestHash: string;
   log: string[];
   state: SyncState;
 }
@@ -627,7 +628,7 @@ export async function applyTrackingPlan(
   const gitPathSet = new Set<string>(["rotunda.json"]);
   const log: string[] = [];
 
-  saveManifestDocument(cwd, plan.nextManifest);
+  const manifestHash = saveManifestDocument(cwd, plan.nextManifest);
   log.push(`MANIFEST ${plan.manifestMutation.kind.toUpperCase()} ${plan.rootName}`);
 
   if (plan.kind === "add") {
@@ -665,6 +666,7 @@ export async function applyTrackingPlan(
 
   return {
     gitPaths: uniqueSorted(gitPathSet),
+    manifestHash,
     log,
     state,
   };

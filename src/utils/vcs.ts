@@ -1,7 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import spawn from "cross-spawn";
 import { loadManifestDocument } from "../core/manifest.js";
+import { hashContent } from "./hash.js";
 import {
   checkGitUnapprovedOutgoingPaths,
   gitCommitAndPush,
@@ -23,6 +25,11 @@ export interface PublishResult {
   pushed: boolean;
 }
 
+export interface PublishApproval {
+  path: string;
+  expectedHash: string | null;
+}
+
 /**
  * Publish is one atomic verb (stage + commit + push), not separate git steps,
  * to prevent over-commit leakage in future backends.
@@ -36,8 +43,16 @@ export interface VcsBackend {
     message: string,
     verifiedTarget?: VerifiedPushTarget,
   ): Promise<PublishResult>;
+  publishApproved?(
+    cwd: string,
+    approvals: readonly PublishApproval[],
+    message: string,
+    verifiedTarget?: VerifiedPushTarget,
+  ): Promise<PublishResult>;
   /** Return the subset of repo-relative paths verified clean in HEAD and pushed to upstream. */
   getPublishedPaths?(cwd: string, paths: string[]): Promise<Set<string>>;
+  inspectPending?(cwd: string, entries: readonly OutgoingPath[], driftedPaths: readonly string[]):
+    Promise<(GitOutgoingCheckResult & { publishedPaths: Set<string> }) | null>;
   /** Return pending paths whose unpushed outgoing commits contain bytes other than expectedHash. */
   getUnapprovedOutgoingPaths?(
     cwd: string,
@@ -78,7 +93,20 @@ interface SodaEnvelope<TData> {
   data?: TData;
   error?: string;
   hint?: string;
-  detail?: { submit?: { commit?: string } };
+  detail?: { code?: string; submit?: { commit?: string } };
+}
+
+class SodaCommandError extends Error {
+  constructor(message: string, readonly code?: string) {
+    super(message);
+  }
+}
+
+function sodaCommandError(command: string, envelope: SodaEnvelope<unknown>): SodaCommandError {
+  return new SodaCommandError(
+    partialSubmitFailure(envelope) ?? `sd ${command} failed: ${envelope.error ?? "unknown error"}`,
+    envelope.detail?.code,
+  );
 }
 
 interface SodaStatusFile {
@@ -92,6 +120,7 @@ interface SodaStatusFile {
 }
 
 interface SodaSchemaEnvelope {
+  cliVersion?: string;
   commands?: Array<{
     path?: string[];
     input?: {
@@ -128,6 +157,32 @@ interface SodaSubmitResult {
   push?: { status: string; commit: string; pushEndpointId?: string };
 }
 
+interface SodaSubmitPreview {
+  head: string | null;
+  headState?: string;
+  tree: string | null;
+  remote: string;
+  remoteBranch: string;
+  remoteTip: string | null;
+  destinationExists: boolean;
+  pushEndpointId: string;
+  ahead: number;
+  approvalToken: string | null;
+  files: Array<{
+    path: string;
+    status: string;
+    action?: string;
+    source?: string | null;
+    destination?: string | null;
+    reason?: string;
+    code?: string;
+    owners: string[];
+    worktreeExists?: boolean;
+    worktreeSha256?: string;
+    sha256?: string;
+  }>;
+}
+
 interface SodaPushPreview {
   status: string;
   upstream: string;
@@ -144,6 +199,7 @@ interface SodaFileStatus {
   opened: boolean;
   matchesRemoteTip: boolean | null;
   remoteExists?: boolean | null;
+  owners?: string[];
 }
 
 interface SodaLiveFileStatus {
@@ -151,6 +207,11 @@ interface SodaLiveFileStatus {
   ahead: number;
   remoteTip?: string | null;
   pushEndpointId: string;
+  head?: string | null;
+  headState?: string;
+  destinationExists?: boolean;
+  remote?: string;
+  remoteBranch?: string;
 }
 
 interface SodaHistoryFile {
@@ -162,8 +223,10 @@ interface SodaHistoryFile {
 }
 
 interface SodaOutgoingHistory {
-  head: string;
+  head: string | null;
+  headState?: string;
   base: string | null;
+  destinationExists?: boolean;
   fullHistory: boolean;
   remote: string;
   remoteBranch: string;
@@ -230,16 +293,14 @@ const defaultSodaRunner: SodaRunner = (args, cwd, input) => {
         resolve({ stdout, stderr });
         return;
       }
-      if (args[0] === "submit" && args.includes("-p")) {
-        try {
-          const message = partialSubmitFailure(JSON.parse(stdout) as SodaEnvelope<unknown>);
-          if (message) {
-            reject(new Error(message));
-            return;
-          }
-        } catch {
-          // Use the ordinary diagnostics when stdout does not contain a receipt.
+      try {
+        const envelope = JSON.parse(stdout) as SodaEnvelope<unknown>;
+        if (envelope.ok === false && (envelope.detail?.code || partialSubmitFailure(envelope))) {
+          reject(sodaCommandError(args[0], envelope));
+          return;
         }
+      } catch {
+        // Use process diagnostics when stdout does not report a Soda error.
       }
       const detail = stderr.trim() || stdout.trim() || `exit code ${code}`;
       reject(new Error(`sd ${args[0]} failed: ${detail}`));
@@ -405,11 +466,19 @@ function isSodaNoWorktreeChangesError(message: string): boolean {
   return /no worktree changes/i.test(message);
 }
 
-type SodaPublishMode = "legacy" | "scoped" | "guarded" | "endpoint";
+type SodaPublishMode = "legacy" | "scoped" | "guarded" | "endpoint" | "snapshot" | "approval" | "recovery";
 const nativeSodaSupport = new WeakMap<SodaRunner, Promise<SodaPublishMode>>();
+
+function supportsApproval(mode: SodaPublishMode): boolean {
+  return mode === "approval" || mode === "recovery";
+}
 
 function isSodaEndpointId(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
+}
+
+function isSodaOid(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{40}$/i.test(value);
 }
 
 export class SodaBackend implements VcsBackend {
@@ -424,7 +493,7 @@ export class SodaBackend implements VcsBackend {
     const { stdout } = await this.run(args, cwd, paths?.join("\0"));
     const envelope = JSON.parse(stdout) as SodaEnvelope<T>;
     if (!envelope.ok) {
-      throw new Error(partialSubmitFailure(envelope) ?? `sd ${args[0]} failed: ${envelope.error ?? "unknown error"}`);
+      throw sodaCommandError(args[0], envelope);
     }
     return envelope.data as T;
   }
@@ -448,7 +517,17 @@ export class SodaBackend implements VcsBackend {
       if (!["-p", "-s", "-e", "-b"].every((name) => names.has(name))) {
         return "scoped";
       }
-      return names.has("-E") ? "endpoint" : "guarded";
+      if (!names.has("-E")) {
+        return "guarded";
+      }
+      const version = schema.cliVersion?.match(/^(\d+)\.(\d+)\.\d+(?:\+[0-9a-z.-]+)?$/i);
+      const atLeast = (minor: number) =>
+        version !== undefined && version !== null &&
+        (Number(version[1]) > 1 || (Number(version[1]) === 1 && Number(version[2]) >= minor));
+      if (names.has("-n") && names.has("-A")) {
+        return atLeast(25) ? "recovery" : "approval";
+      }
+      return atLeast(23) ? "snapshot" : "endpoint";
     })();
     nativeSodaSupport.set(this.run, probe);
     void probe.catch(() => nativeSodaSupport.delete(this.run));
@@ -712,7 +791,7 @@ export class SodaBackend implements VcsBackend {
     }
     const head = status.summary.head;
     const guarded = mode !== "scoped";
-    const endpointLease = mode === "endpoint";
+    const endpointLease = mode === "endpoint" || mode === "snapshot" || supportsApproval(mode);
     if (verifiedTarget?.pushEndpointId && !endpointLease) {
       throw new Error("The installed Soda does not support the verified push endpoint lease.");
     }
@@ -842,6 +921,195 @@ export class SodaBackend implements VcsBackend {
     return { committedPaths: selection.committedPaths, pushed: true };
   }
 
+  async publishApproved(
+    cwd: string,
+    approvals: readonly PublishApproval[],
+    message: string,
+    verifiedTarget?: VerifiedPushTarget,
+  ): Promise<PublishResult> {
+    const hashes = new Map(approvals.map(({ path, expectedHash }) => [normalizeRepoPath(path), expectedHash]));
+    const paths = [...hashes.keys()];
+    if (paths.length === 0) {
+      return this.publish(cwd, paths, message, verifiedTarget);
+    }
+    const mode = await this.publishMode(cwd);
+    if (!supportsApproval(mode)) {
+      return this.publish(cwd, paths, message, verifiedTarget);
+    }
+
+    const recovery = mode === "recovery";
+    const scopeArgs = ["-p", "-o", "-f", "-", "-0"];
+    let expectUnborn = recovery && verifiedTarget?.verifiedHeadSha === null && verifiedTarget.destinationTipSha === null;
+    const firstLease: string[] = [];
+    if (expectUnborn && verifiedTarget) {
+      if (!isSodaEndpointId(verifiedTarget.pushEndpointId)) {
+        throw new Error("Soda history did not confirm the push endpoint; retry to recheck outgoing commits.");
+      }
+      firstLease.push("-b", `${verifiedTarget.remote}/${verifiedTarget.branch}`, "-E", verifiedTarget.pushEndpointId);
+    }
+    const readPreview = async (scope: string[]) => {
+      const inspect = () => this.sd<SodaSubmitPreview>(["submit", "-n", ...scopeArgs,
+        ...(expectUnborn ? ["-s", "none", "-e", "none", ...firstLease] : []),
+      ], cwd, scope);
+      let result: SodaSubmitPreview;
+      try {
+        result = await inspect();
+      } catch (error) {
+        if (!recovery || verifiedTarget || expectUnborn || !(error instanceof SodaCommandError) || error.code !== "unborn") {
+          throw error;
+        }
+        expectUnborn = true;
+        result = await inspect();
+      }
+      const validHead = expectUnborn
+        ? result?.headState === "unborn" && result.head === null && result.remoteTip === null
+        : isSodaOid(result?.head) && (!recovery || result.headState === "present");
+      if (!validHead || !this.extractPushBinding(result) ||
+          (result.remoteTip !== null && !isSodaOid(result.remoteTip)) ||
+          result.destinationExists !== (result.remoteTip !== null) ||
+          !isSodaEndpointId(result.pushEndpointId) || !Number.isInteger(result.ahead) || result.ahead < 0 ||
+          !Array.isArray(result.files) || result.files.length !== scope.length) {
+        throw new Error("Soda did not confirm the scope and bound publish destination.");
+      }
+      const byPath = new Map(result.files.map(row => [row.path, row]));
+      if (!scope.every(path => byPath.has(path))) {
+        throw new Error("Soda did not confirm the exact requested paths.");
+      }
+      return { result, byPath };
+    };
+    let scope = paths;
+    let { result: preview, byPath } = await readPreview(scope);
+    const matchesTarget = (target: VerifiedPushTarget) =>
+      preview.remote === target.remote && preview.remoteBranch === target.branch &&
+      preview.remoteTip === target.destinationTipSha && preview.head === target.verifiedHeadSha &&
+      preview.pushEndpointId === target.pushEndpointId;
+    if (verifiedTarget && !matchesTarget(verifiedTarget)) {
+      throw new Error("Soda HEAD or push destination changed since history verification; retry.");
+    }
+
+    // Soda 1.24 refuses paths already deleted in HEAD. Skip only an approved
+    // absence with no owner, and pin any second preview to the first snapshot.
+    const alreadyAbsent = recovery ? [] : paths.filter(path => {
+      const row = byPath.get(path)!;
+      return row.status === "refused" && row.reason === "not a submit file" &&
+        Array.isArray(row.owners) && row.owners.length === 0 &&
+        hashes.get(path) === null && !existsSync(join(cwd, path));
+    });
+    const omitted = new Set(alreadyAbsent);
+    scope = paths.filter(path => !omitted.has(path));
+    if (scope.length > 0 && omitted.size > 0 && preview.files.some(row => row.status === "included")) {
+      const target = {
+        remote: preview.remote, branch: preview.remoteBranch,
+        destinationTipSha: preview.remoteTip, verifiedHeadSha: preview.head,
+        pushEndpointId: preview.pushEndpointId, outgoingRangeArgs: [],
+      };
+      ({ result: preview, byPath } = await readPreview(scope));
+      if (!matchesTarget(target)) {
+        throw new Error("Soda HEAD or push destination changed during publish preview; retry.");
+      }
+    }
+
+    const committedPaths: string[] = [];
+    const caseMoves = new Map<string, string>();
+    for (const path of scope) {
+      const row = byPath.get(path)!;
+      if (row.status === "ignored") {
+        throw new Error(`Soda cannot publish ignored path ${path}.`);
+      }
+      if (recovery && (row.status === "alreadyAbsent" || row.status === "unchanged")) {
+        const absent = row.worktreeExists === false && row.worktreeSha256 == null && hashes.get(path) === null;
+        const matches = row.status !== "alreadyAbsent" && row.worktreeExists === true &&
+          isSodaEndpointId(row.worktreeSha256) && row.worktreeSha256 === hashes.get(path);
+        if (!Array.isArray(row.owners) || row.owners.length > 0 || (!absent && !matches)) {
+          throw new Error(`Soda preview for ${path} no longer matches approved content.`);
+        }
+        continue;
+      }
+      if (row.status === "unchanged") {
+        const bytes = await readFile(join(cwd, path)).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") {
+            throw error;
+          }
+          return null;
+        });
+        if ((bytes === null ? null : hashContent(bytes)) !== hashes.get(path)) {
+          throw new Error(`Soda preview for ${path} no longer matches approved content.`);
+        }
+        continue;
+      }
+      if (row.status !== "included" || !Array.isArray(row.owners) || row.owners.length !== 1 || row.owners[0] !== "default") {
+        throw new Error(`Soda refused approved path ${path}: ${row.reason ?? row.code ?? "not exclusively owned by the default changelist"}.`);
+      }
+      let deleted = row.action === "delete";
+      if (row.action === "move") {
+        const { source, destination } = row;
+        if (!source || !destination || source === destination || (path !== source && path !== destination) ||
+            byPath.get(source)?.status !== "included" || byPath.get(destination)?.status !== "included" ||
+            byPath.get(source)?.source !== source || byPath.get(destination)?.source !== source ||
+            byPath.get(source)?.destination !== destination || byPath.get(destination)?.destination !== destination) {
+          throw new Error(`Soda did not confirm both exact paths of move ${path}.`);
+        }
+        deleted = path === source;
+        if (repoPathKey(source, this.platform) === repoPathKey(destination, this.platform)) {
+          caseMoves.set(source, destination);
+        }
+      } else if (row.action !== "edit" && row.action !== "add" && !deleted) {
+        throw new Error(`Soda did not confirm the intended change for ${path}.`);
+      }
+      if (deleted ? hashes.get(path) !== null || row.worktreeSha256 !== undefined || row.sha256 !== undefined
+        : !isSodaEndpointId(row.worktreeSha256) || row.worktreeSha256 !== hashes.get(path) ||
+          !isSodaEndpointId(row.sha256)) {
+        throw new Error(`Soda preview for ${path} no longer matches approved content.`);
+      }
+      if (!deleted && row.sha256 !== row.worktreeSha256) {
+        const bytes = await readFile(join(cwd, path));
+        const text = bytes.toString("utf8");
+        // Allow Git's CRLF cleanup, not arbitrary clean-filter transformations.
+        if (hashContent(bytes) !== row.worktreeSha256 || !Buffer.from(text).equals(bytes) ||
+            hashContent(text.replace(/\r\n/g, "\n")) !== row.sha256) {
+          throw new Error(`Soda would change approved content for ${path} with a Git filter.`);
+        }
+      }
+      committedPaths.push(path);
+    }
+
+    const lease = ["-b", `${preview.remote}/${preview.remoteBranch}`,
+      "-e", preview.remoteTip ?? "none", "-E", preview.pushEndpointId, "-s", preview.head ?? "none"];
+    if (alreadyAbsent.some(path => existsSync(join(cwd, path)))) {
+      throw new Error("An approved deletion changed during Soda publish preview; retry.");
+    }
+    if (committedPaths.length === 0) {
+      const pushed = preview.head !== null && (preview.ahead > 0 || preview.remoteTip === null);
+      if (pushed) {
+        await this.sd(["push", ...lease], cwd);
+      } else if (preview.remoteTip !== preview.head) {
+        throw new Error("Soda destination is ahead of local HEAD; update the workspace and retry.");
+      }
+      return { committedPaths, pushed };
+    }
+    if (!isSodaEndpointId(preview.approvalToken) || !isSodaOid(preview.tree)) {
+      throw new Error("Soda did not confirm approval of the exact publish scope.");
+    }
+    const [submitted] = await this.sd<SodaSubmitResult[]>(
+      ["submit", ...scopeArgs, "-A", preview.approvalToken, ...lease, "-d", message], cwd, scope,
+    );
+    const receiptKey = (path: string) => caseMoves.get(normalizeRepoPath(path)) ?? normalizeRepoPath(path);
+    const expected = new Set(committedPaths.map(receiptKey));
+    if (!isSodaOid(submitted?.commit) || !Array.isArray(submitted.parents) ||
+        (preview.head === null ? submitted.parents.length !== 0
+          : submitted.parents.length !== 1 || submitted.parents[0] !== preview.head) ||
+        !Array.isArray(submitted.committedPaths) || new Set(submitted.committedPaths.map(receiptKey)).size !== expected.size ||
+        submitted.committedPaths.some(path => !expected.has(receiptKey(path))) ||
+        !Array.isArray(submitted.remainingOpened) || submitted.remainingOpened.some(path => hashes.has(normalizeRepoPath(path))) ||
+        (caseMoves.size > 0 && (submitted.caseOnlyMoves?.length !== caseMoves.size ||
+          [...caseMoves].some(([before, after]) => !submitted.caseOnlyMoves?.some(move => move.before === before && move.after === after)))) ||
+        submitted.push?.status !== "published" || submitted.push.commit !== submitted.commit ||
+        submitted.push.pushEndpointId !== preview.pushEndpointId) {
+      throw new Error("Soda did not confirm the approved commit scope and publication.");
+    }
+    return { committedPaths, pushed: true };
+  }
+
   async publish(
     cwd: string,
     paths: string[],
@@ -946,7 +1214,7 @@ export class SodaBackend implements VcsBackend {
     return { committedPaths, pushed: true };
   }
 
-  private extractPushBinding(summary: SodaStatusData["summary"]): GitPushTargetOverride | null {
+  private extractPushBinding(summary: Pick<SodaStatusData["summary"], "remote" | "remoteBranch">): GitPushTargetOverride | null {
     const remote = summary.remote?.trim();
     const branch = summary.remoteBranch?.trim();
     if (!remote || !branch) {
@@ -977,20 +1245,49 @@ export class SodaBackend implements VcsBackend {
     if (paths.length === 0) {
       return published;
     }
-    const status = await this.sd<SodaStatusData>(["status"], cwd);
+    const nativeMode = await this.publishMode(cwd);
+    if (supportsApproval(nativeMode)) {
+      const normalized = [...new Set(paths.map(normalizeRepoPath))];
+      let batch: SodaLiveFileStatus;
+      try {
+        batch = await this.sd(["files", "-s", "-p", "-B", "-f", "-", "-0"], cwd, normalized);
+      } catch (error) {
+        if (nativeMode === "recovery"
+          ? error instanceof SodaCommandError && error.code === "unbound"
+          : error instanceof Error && error.message.includes("soda: no publication binding")) {
+          return published;
+        }
+        throw error;
+      }
+      return this.publishedFromFileStatus(cwd, paths, batch);
+    }
+    const snapshotMode = nativeMode === "snapshot";
+    let status = await this.sd<SodaStatusData>(snapshotMode ? ["status", "-s"] : ["status"], cwd);
     const binding = this.extractPushBinding(status.summary);
     if (!binding) {
       return published;
     }
-    const mode = this.hasLegacyOpaqueMove(status) ? "legacy" : await this.inspectionMode(cwd, status, binding);
+    const scopedSnapshot = snapshotMode && status.summary.initialized === true;
+    if (snapshotMode && !scopedSnapshot) {
+      status = await this.sd<SodaStatusData>(["status"], cwd);
+      if (status.summary.remote !== binding.remote || status.summary.remoteBranch !== binding.branch) {
+        return published;
+      }
+    }
+    const mode = scopedSnapshot ? "snapshot"
+      : this.hasLegacyOpaqueMove(status) ? "legacy" : await this.inspectionMode(cwd, status, binding);
     if (mode !== "legacy") {
       const pathArgs = ["-b", `${binding.remote}/${binding.branch}`, "-f", "-", "-0"];
       const normalized = paths.map(normalizeRepoPath);
       let rows: SodaFileStatus[];
-      if (mode === "endpoint") {
+      if (mode === "endpoint" || mode === "snapshot") {
         const batch = await this.sd<SodaLiveFileStatus>(["files", "-s", "-p", ...pathArgs], cwd, normalized);
         if (!batch.remoteTip || !/^[0-9a-f]{40}$/i.test(batch.remoteTip) ||
             batch.ahead !== 0 || !isSodaEndpointId(batch.pushEndpointId)) {
+          return published;
+        }
+        if (scopedSnapshot && (!batch.head || batch.head !== status.summary.head ||
+            batch.remote !== binding.remote || batch.remoteBranch !== binding.branch || !Array.isArray(batch.files))) {
           return published;
         }
         rows = batch.files;
@@ -1002,12 +1299,13 @@ export class SodaBackend implements VcsBackend {
         rows = await this.sd<SodaFileStatus[]>(["files", "-s", "-r", preview.remoteTip, ...pathArgs], cwd, normalized);
       }
       const byPath = new Map(rows.map((row) => [row.path, row]));
-      const opened = collectOpenedKeys(status.files, this.platform);
+      const opened = scopedSnapshot ? null : collectOpenedKeys(status.files, this.platform);
       const deletions: string[] = [];
       for (const path of paths) {
         const normalized = normalizeRepoPath(path);
         const row = byPath.get(normalized);
-        if (!row || row.ignored !== false || row.opened !== false || opened.has(repoPathKey(path, this.platform))) {
+        if (!row || row.ignored !== false || row.opened !== false || opened?.has(repoPathKey(path, this.platform)) ||
+            (scopedSnapshot && (!Array.isArray(row.owners) || row.owners.length !== 0))) {
           continue;
         }
         if (row.tracked === true && row.matchesRemoteTip === true) {
@@ -1045,6 +1343,58 @@ export class SodaBackend implements VcsBackend {
     // Verify against the live tip of Soda's bound remote/branch so stale local
     // ahead counts or divergent Git upstreams cannot falsely confirm publication.
     return getGitPublishedPaths(cwd, cleanCandidates, binding);
+  }
+
+  private publishedFromFileStatus(cwd: string, paths: readonly string[], batch: SodaLiveFileStatus): Set<string> {
+    const published = new Set<string>();
+    if (!isSodaOid(batch.head) || !isSodaOid(batch.remoteTip) || batch.ahead !== 0 ||
+        !isSodaEndpointId(batch.pushEndpointId) || !this.extractPushBinding(batch) || !Array.isArray(batch.files)) {
+      return published;
+    }
+    const rows = new Map(batch.files.map(row => [row.path, row]));
+    for (const path of paths) {
+      const row = rows.get(normalizeRepoPath(path));
+      if (!row || row.opened !== false || row.ignored !== false || !Array.isArray(row.owners) || row.owners.length !== 0) {
+        continue;
+      }
+      if ((row.tracked === true && row.matchesRemoteTip === true) ||
+          (row.tracked === false && row.remoteExists === false && !existsSync(join(cwd, path)))) {
+        published.add(path);
+      }
+    }
+    return published;
+  }
+
+  async inspectPending(cwd: string, entries: readonly OutgoingPath[], driftedPaths: readonly string[]):
+    Promise<(GitOutgoingCheckResult & { publishedPaths: Set<string> }) | null> {
+    if (await this.publishMode(cwd) !== "recovery") {
+      return null;
+    }
+    const unverified = {
+      unapprovedPaths: new Set(entries.map(entry => entry.path)),
+      verifiedTarget: null,
+      publishedPaths: new Set<string>(),
+    };
+    try {
+      const paths = [...new Set([...entries.map(entry => entry.path), ...driftedPaths].map(normalizeRepoPath))];
+      const batch = await this.sd<SodaLiveFileStatus & Pick<SodaOutgoingHistory, "commits" | "fullHistory">>(
+        ["files", "-s", "-p", "-B", "-H", "-f", "-", "-0"], cwd, paths,
+      );
+      const { remote, remoteBranch, head, remoteTip, destinationExists } = batch;
+      if (!remote || !remoteBranch || head === undefined || remoteTip === undefined) {
+        return unverified;
+      }
+      const history = this.checkBoundHistory(entries, { ...batch, remote, remoteBranch, head, base: remoteTip, destinationExists });
+      if (!history) {
+        return unverified;
+      }
+      return {
+        ...history,
+        publishedPaths: this.publishedFromFileStatus(cwd, [...driftedPaths, ...history.unapprovedPaths], batch),
+      };
+    } catch {
+      return unverified;
+    }
   }
 
   private async assertVerifiedTargetUnchanged(
@@ -1096,21 +1446,29 @@ export class SodaBackend implements VcsBackend {
     }
     const unverified = { unapprovedPaths: new Set(entries.map((entry) => entry.path)), verifiedTarget: null };
     try {
+      if (await this.publishMode(cwd) === "recovery") {
+        const paths = [...new Set(entries.map((entry) => normalizeRepoPath(entry.path)))];
+        const history = await this.sd<SodaOutgoingHistory>(["history", "-o", "-B", "-a", "-f", "-", "-0"], cwd, paths);
+        return this.checkBoundHistory(entries, history) ?? unverified;
+      }
       const status = await this.sd<SodaStatusData>(["status", "-s"], cwd);
       const binding = this.extractPushBinding(status.summary);
       if (!binding) {
         return unverified;
       }
       const mode = await this.inspectionMode(cwd, status, binding);
-      if (mode === "guarded" || mode === "endpoint") {
+      if (mode === "guarded" || mode === "endpoint" || mode === "snapshot" || mode === "approval") {
+        const endpointLease = mode !== "guarded";
+        const autoRange = mode === "snapshot" || mode === "approval";
         const args = ["-b", `${binding.remote}/${binding.branch}`, "-f", "-", "-0"];
         const paths = [...new Set(entries.map((entry) => normalizeRepoPath(entry.path)))];
         const valid = (history: SodaOutgoingHistory) => history.fullHistory === true &&
           history.remote === binding.remote && history.remoteBranch === binding.branch && Boolean(history.pushEndpoint) &&
-          /^[0-9a-f]{40}$/i.test(history.head) && (history.base === null || /^[0-9a-f]{40}$/i.test(history.base)) &&
-          (mode !== "endpoint" || isSodaEndpointId(history.pushEndpointId));
-        let history = await this.sd<SodaOutgoingHistory>(["history", "-o", ...args], cwd, paths);
-        if (!valid(history)) {
+          isSodaOid(history.head) && (history.base === null || isSodaOid(history.base)) &&
+          (!endpointLease || isSodaEndpointId(history.pushEndpointId));
+        const historyArgs = autoRange ? ["history", "-o", "-a"] : ["history", "-o"];
+        let history = await this.sd<SodaOutgoingHistory>([...historyArgs, ...args], cwd, paths);
+        if (!valid(history) || (autoRange && history.destinationExists !== (history.base !== null))) {
           return unverified;
         }
         if (history.base === null && mode === "endpoint") {
@@ -1122,12 +1480,12 @@ export class SodaBackend implements VcsBackend {
           }
           history = reduced;
         }
-        if (history.base !== null || mode === "endpoint") {
+        if (history.base !== null || endpointLease) {
           const verifiedTarget: VerifiedPushTarget = {
             ...binding,
             destinationTipSha: history.base,
             verifiedHeadSha: history.head,
-            ...(mode === "endpoint" ? { pushEndpointId: history.pushEndpointId } : {}),
+            ...(endpointLease ? { pushEndpointId: history.pushEndpointId } : {}),
             outgoingRangeArgs: history.base === null ? [] : [`${history.base}..${history.head}`],
           };
           const unapprovedPaths = this.checkHistoryPaths(entries, history, true);
@@ -1158,6 +1516,32 @@ export class SodaBackend implements VcsBackend {
     } catch {
       return unverified;
     }
+  }
+
+  private checkBoundHistory(entries: readonly OutgoingPath[], history: SodaOutgoingHistory): GitOutgoingCheckResult | null {
+    const binding = this.extractPushBinding(history);
+    const unborn = history.headState === "unborn" && history.head === null && history.base === null &&
+      Array.isArray(history.commits) && history.commits.length === 0;
+    if (!binding || history.fullHistory !== true ||
+        (!unborn && (history.headState !== "present" || !isSodaOid(history.head))) ||
+        (history.base !== null && !isSodaOid(history.base)) || history.destinationExists !== (history.base !== null) ||
+        !isSodaEndpointId(history.pushEndpointId) || !Array.isArray(history.commits)) {
+      return null;
+    }
+    const unapprovedPaths = this.checkHistoryPaths(entries, history, true);
+    if (!unapprovedPaths) {
+      return null;
+    }
+    return {
+      unapprovedPaths,
+      verifiedTarget: {
+        ...binding,
+        destinationTipSha: history.base,
+        verifiedHeadSha: history.head,
+        pushEndpointId: history.pushEndpointId,
+        outgoingRangeArgs: history.base === null ? [] : [`${history.base}..${history.head}`],
+      },
+    };
   }
 
   private async inspectOutgoingPaths(
