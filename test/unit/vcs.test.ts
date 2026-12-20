@@ -213,6 +213,44 @@ describe("resolveSelfUpdateBackend", () => {
 });
 
 describe("SodaBackend.publish", () => {
+  it("pins the verified endpoint and publishes a case-only move in the combined submit", async () => {
+    const head = "a".repeat(40);
+    const tip = "b".repeat(40);
+    const commit = "c".repeat(40);
+    const endpoint = "d".repeat(64);
+    const calls: string[][] = [];
+    const backend = new SodaBackend(async (args, _cwd, input) => {
+      calls.push(args);
+      if (args[0] === "schema") {
+        return { stdout: JSON.stringify({ commands: [{ path: ["submit"], input: {
+          flags: ["-f", "-0", "-o", "-p", "-s", "-e", "-b", "-E"].map((name) => ({ name })),
+        } }] }), stderr: "" };
+      }
+      if (args[0] === "status") {
+        return { stdout: JSON.stringify({ ok: true, data: {
+          summary: { initialized: true, head, remote: "origin", remoteBranch: "main" },
+          files: [{ ...openedFile("GUIDE.md"), action: "move", oldPath: "guide.md" }],
+        } }), stderr: "" };
+      }
+      assert.deepEqual({ args, paths: input?.split("\0").sort() }, {
+        args: ["submit", "-d", "rename", "-f", "-", "-0", "-o", "-p", "-s", head, "-b", "origin/main", "-e", tip, "-E", endpoint],
+        paths: ["GUIDE.md", "guide.md"],
+      });
+      return { stdout: JSON.stringify({ ok: true, data: [{
+        commit, parents: [head], committedPaths: ["guide.md"], remainingOpened: [],
+        caseOnlyMoves: [{ before: "guide.md", after: "GUIDE.md" }],
+        push: { status: "published", commit, pushEndpointId: endpoint },
+      }] }), stderr: "" };
+    }, "win32");
+    assert.deepEqual({
+      result: await backend.publish("/repo", ["guide.md", "GUIDE.md"], "rename", {
+        remote: "origin", branch: "main", destinationTipSha: tip, verifiedHeadSha: head,
+        outgoingRangeArgs: [], pushEndpointId: endpoint,
+      }),
+      calls: calls.map(([command]) => command),
+    }, { result: { committedPaths: ["guide.md", "GUIDE.md"], pushed: true }, calls: ["status", "schema", "submit"] });
+  });
+
   it("uses Soda's guarded submit and push in one operation on an approved source and destination", async () => {
     const source = "a".repeat(40);
     const tip = "b".repeat(40);
@@ -286,6 +324,59 @@ describe("SodaBackend.publish", () => {
   });
 
   describe("SodaBackend native inspection", () => {
+    it("uses live push file status directly and requires an existing tip with no outgoing commits", async () => {
+      const path = "deleted.md";
+      const calls: string[] = [];
+      const backend = new SodaBackend(async (args, _cwd, input) => {
+        calls.push(args[0]);
+        const responses: Record<string, unknown> = {
+          schema: { commands: [{ path: ["submit"], input: {
+            flags: ["-f", "-0", "-o", "-p", "-s", "-e", "-b", "-E"].map((name) => ({ name })),
+          } }] },
+          status: { ok: true, data: { summary: { initialized: true, remote: "origin", remoteBranch: "main" }, files: [] } },
+          files: { ok: true, data: {
+            files: [{ path, opened: false, ignored: false, tracked: false, remoteExists: false, matchesRemoteTip: false }],
+            ahead: 0, behind: 1, remoteTip: "a".repeat(40), pushEndpointId: "b".repeat(64),
+          } },
+        };
+        if (args[0] === "files") {
+          assert.deepEqual({ args, input }, { args: ["files", "-s", "-p", "-b", "origin/main", "-f", "-", "-0"], input: path });
+        }
+        return { stdout: JSON.stringify(responses[args[0]]), stderr: "" };
+      });
+      assert.deepEqual({ published: await backend.getPublishedPaths("/repo", [path]), calls }, {
+        published: new Set([path]), calls: ["status", "schema", "files"],
+      });
+    });
+
+    it("leases a new branch after Soda subtracts already published history", async () => {
+      const head = "a".repeat(40);
+      const endpoint = "b".repeat(64);
+      const calls: boolean[] = [];
+      const backend = new SodaBackend(async (args, _cwd, input) => {
+        const responses: Record<string, unknown> = {
+          schema: { commands: [{ path: ["submit"], input: {
+            flags: ["-f", "-0", "-o", "-p", "-s", "-e", "-b", "-E"].map((name) => ({ name })),
+          } }] },
+          status: { ok: true, data: { summary: { initialized: true, remote: "origin", remoteBranch: "new" } } },
+          history: { ok: true, data: {
+            head, base: null, fullHistory: true, remote: "origin", remoteBranch: "new", pushEndpoint: "publish.git",
+            pushEndpointId: endpoint, commits: args.includes("-n") ? [] : [{ files: [{ path: "old.md", sha256: "old" }] }],
+          } },
+        };
+        if (args[0] === "history") {
+          assert.equal(input, "old.md");
+          calls.push(args.includes("-n"));
+        }
+        return { stdout: JSON.stringify(responses[args[0]]), stderr: "" };
+      });
+      const result = await backend.checkUnapprovedOutgoingPaths("/repo", [{ path: "old.md", expectedHash: "approved" }]);
+      assert.deepEqual({
+        unapproved: result.unapprovedPaths, target: result.verifiedTarget?.pushEndpointId,
+        tip: result.verifiedTarget?.destinationTipSha, calls,
+      }, { unapproved: new Set(), target: endpoint, tip: null, calls: [false, true] });
+    });
+
     it("checks both ends of a rename using one live literal history query", async () => {
       const source = "skills/[old].md";
       const destination = "skills/[new].md";

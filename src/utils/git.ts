@@ -202,6 +202,8 @@ export interface VerifiedPushTarget {
   destinationTipSha: string | null;
   /** Local HEAD commit SHA inspected during verification, used to keep check and push bound to one commit. */
   verifiedHeadSha?: string | null;
+  /** Opaque identity from live Soda inspection, when the installed version supports endpoint leases. */
+  pushEndpointId?: string;
   outgoingRangeArgs: string[];
 }
 

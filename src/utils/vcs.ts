@@ -124,7 +124,8 @@ interface SodaSubmitResult {
   parents: string[];
   committedPaths: string[];
   remainingOpened: string[];
-  push?: { status: string; commit: string };
+  caseOnlyMoves?: Array<{ before: string; after: string }>;
+  push?: { status: string; commit: string; pushEndpointId?: string };
 }
 
 interface SodaPushPreview {
@@ -133,6 +134,7 @@ interface SodaPushPreview {
   ahead: number;
   commit: string;
   remoteTip?: string;
+  pushEndpointId?: string;
 }
 
 interface SodaFileStatus {
@@ -142,6 +144,13 @@ interface SodaFileStatus {
   opened: boolean;
   matchesRemoteTip: boolean | null;
   remoteExists?: boolean | null;
+}
+
+interface SodaLiveFileStatus {
+  files: SodaFileStatus[];
+  ahead: number;
+  remoteTip?: string | null;
+  pushEndpointId: string;
 }
 
 interface SodaHistoryFile {
@@ -159,6 +168,7 @@ interface SodaOutgoingHistory {
   remote: string;
   remoteBranch: string;
   pushEndpoint?: string | null;
+  pushEndpointId?: string;
   commits: Array<{ files: SodaHistoryFile[] }>;
 }
 
@@ -395,8 +405,12 @@ function isSodaNoWorktreeChangesError(message: string): boolean {
   return /no worktree changes/i.test(message);
 }
 
-type SodaPublishMode = "legacy" | "scoped" | "guarded";
+type SodaPublishMode = "legacy" | "scoped" | "guarded" | "endpoint";
 const nativeSodaSupport = new WeakMap<SodaRunner, Promise<SodaPublishMode>>();
+
+function isSodaEndpointId(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
+}
 
 export class SodaBackend implements VcsBackend {
   private pushLeaseSupport: Promise<boolean> | null = null;
@@ -431,7 +445,10 @@ export class SodaBackend implements VcsBackend {
       if (!["-f", "-0", "-o"].every((name) => names.has(name))) {
         return "legacy";
       }
-      return ["-p", "-s", "-e", "-b"].every((name) => names.has(name)) ? "guarded" : "scoped";
+      if (!["-p", "-s", "-e", "-b"].every((name) => names.has(name))) {
+        return "scoped";
+      }
+      return names.has("-E") ? "endpoint" : "guarded";
     })();
     nativeSodaSupport.set(this.run, probe);
     void probe.catch(() => nativeSodaSupport.delete(this.run));
@@ -685,7 +702,7 @@ export class SodaBackend implements VcsBackend {
     intended: string[],
     selection: { assignPaths: string[]; committedPaths: string[] },
     message: string,
-    guarded: boolean,
+    mode: Exclude<SodaPublishMode, "legacy">,
     verifiedTarget?: VerifiedPushTarget,
   ): Promise<PublishResult> {
     const key = (path: string) => repoPathKey(path, this.platform);
@@ -694,12 +711,37 @@ export class SodaBackend implements VcsBackend {
       throw new Error("Soda stream binding changed since history verification; retry to recheck outgoing commits.");
     }
     const head = status.summary.head;
+    const guarded = mode !== "scoped";
+    const endpointLease = mode === "endpoint";
+    if (verifiedTarget?.pushEndpointId && !endpointLease) {
+      throw new Error("The installed Soda does not support the verified push endpoint lease.");
+    }
     const headChanged = "Local HEAD changed since history verification; retry to recheck outgoing commits.";
     if (verifiedTarget?.verifiedHeadSha && head !== verifiedTarget.verifiedHeadSha) {
       throw new Error(headChanged);
     }
     const bindingArgs = binding && (guarded || verifiedTarget) ? ["-b", `${binding.remote}/${binding.branch}`] : [];
+    let endpointId = verifiedTarget?.pushEndpointId;
     const leaseArgs = verifiedTarget ? ["-e", verifiedTarget.destinationTipSha ?? "none"] : [];
+    if (endpointLease) {
+      if (verifiedTarget && !isSodaEndpointId(endpointId)) {
+        throw new Error("Soda history did not confirm the push endpoint; retry to recheck outgoing commits.");
+      }
+      if (!verifiedTarget && binding && head && (selection.assignPaths.length > 0 || status.summary.ahead > 0)) {
+        const preview = await this.previewPush(cwd, binding);
+        if (preview.commit !== head) {
+          throw new Error(headChanged);
+        }
+        endpointId = preview.pushEndpointId;
+        if (!isSodaEndpointId(endpointId)) {
+          throw new Error("Soda preview did not confirm the push endpoint.");
+        }
+        leaseArgs.push("-e", preview.remoteTip ?? "none");
+      }
+      if (endpointId) {
+        leaseArgs.push("-E", endpointId);
+      }
+    }
     const pushArgs = ["push", ...bindingArgs, ...leaseArgs];
     if (selection.assignPaths.length === 0) {
       const pushed = verifiedTarget
@@ -708,7 +750,8 @@ export class SodaBackend implements VcsBackend {
       if (!pushed && verifiedTarget) {
         if (guarded && binding) {
           const preview = await this.previewPush(cwd, binding);
-          if (preview.commit !== head || (preview.remoteTip ?? null) !== verifiedTarget.destinationTipSha) {
+          if (preview.commit !== head || (preview.remoteTip ?? null) !== verifiedTarget.destinationTipSha ||
+              (endpointLease && preview.pushEndpointId !== endpointId)) {
             throw new Error("Soda HEAD or push destination changed since history verification; retry.");
           }
         } else {
@@ -731,7 +774,7 @@ export class SodaBackend implements VcsBackend {
 
     const selected = new Set(selection.assignPaths.map(key));
     const scope = new Set<string>();
-    let caseOnlyMove = false;
+    const caseOnlyMoves = new Map<string, string>();
     for (const file of status.files) {
       if (!selected.has(key(file.path))) {
         continue;
@@ -743,13 +786,15 @@ export class SodaBackend implements VcsBackend {
       const source = file.oldPath ?? file.from;
       if (file.action === "move" && source) {
         scope.add(normalizeRepoPath(source));
-        caseOnlyMove ||= key(source) === key(file.path);
+        if (key(source) === key(file.path)) {
+          caseOnlyMoves.set(normalizeRepoPath(source), normalizeRepoPath(file.path));
+        }
       }
     }
     if (scope.size === 0) {
       throw new Error("Cannot determine the literal Soda submit scope.");
     }
-    const combine = guarded && Boolean(head && binding) && !caseOnlyMove;
+    const combine = guarded && Boolean(head && binding) && (endpointLease || caseOnlyMoves.size === 0);
     const submitArgs = ["submit", "-d", message, "-f", "-", "-0", "-o"];
     if (combine && head) {
       submitArgs.push("-p", "-s", head, ...bindingArgs, ...leaseArgs);
@@ -770,11 +815,19 @@ export class SodaBackend implements VcsBackend {
       throw new Error("sd submit did not commit exactly the intended paths; run `sd status` before pushing.");
     }
     if (combine) {
-      if (submitted.push?.status !== "published" || submitted.push.commit !== submitted.commit) {
+      if (caseOnlyMoves.size > 0 &&
+          (!Array.isArray(submitted.caseOnlyMoves) || submitted.caseOnlyMoves.length !== caseOnlyMoves.size ||
+            new Map(submitted.caseOnlyMoves.map(({ before, after }) => [before, after])).size !== caseOnlyMoves.size ||
+            submitted.caseOnlyMoves.some(({ before, after }) => caseOnlyMoves.get(before) !== after))) {
+        throw new Error(`sd submit did not confirm the exact case-only moves in commit ${submitted.commit}.`);
+      }
+      if (submitted.push?.status !== "published" || submitted.push.commit !== submitted.commit ||
+          (endpointLease && submitted.push.pushEndpointId !== endpointId)) {
         throw new Error(`sd submit did not confirm publication of local commit ${submitted.commit}.`);
       }
       return { committedPaths: selection.committedPaths, pushed: true };
     }
+    const caseOnlyMove = caseOnlyMoves.size > 0;
     if (verifiedTarget || caseOnlyMove) {
       // Soda's result can fold case-only paths. Check the workspace as well in that case.
       const after = await this.sd<SodaStatusData>(caseOnlyMove ? ["status"] : ["status", "-s"], cwd);
@@ -815,8 +868,11 @@ export class SodaBackend implements VcsBackend {
     if (status.summary.initialized && !this.hasLegacyOpaqueMove(status)) {
       const mode = await this.publishMode(cwd);
       if (mode !== "legacy") {
-        return this.publishScoped(cwd, status, uniquePaths, { assignPaths, committedPaths }, message, mode === "guarded", verifiedTarget);
+        return this.publishScoped(cwd, status, uniquePaths, { assignPaths, committedPaths }, message, mode, verifiedTarget);
       }
+    }
+    if (verifiedTarget?.pushEndpointId) {
+      throw new Error("Cannot publish with the verified Soda endpoint because the selected paths cannot be scoped.");
     }
 
     if (assignPaths.length === 0) {
@@ -928,15 +984,23 @@ export class SodaBackend implements VcsBackend {
     }
     const mode = this.hasLegacyOpaqueMove(status) ? "legacy" : await this.inspectionMode(cwd, status, binding);
     if (mode !== "legacy") {
-      const preview = await this.previewPush(cwd, binding);
-      if (!preview.remoteTip || preview.ahead !== 0) {
-        return published;
+      const pathArgs = ["-b", `${binding.remote}/${binding.branch}`, "-f", "-", "-0"];
+      const normalized = paths.map(normalizeRepoPath);
+      let rows: SodaFileStatus[];
+      if (mode === "endpoint") {
+        const batch = await this.sd<SodaLiveFileStatus>(["files", "-s", "-p", ...pathArgs], cwd, normalized);
+        if (!batch.remoteTip || !/^[0-9a-f]{40}$/i.test(batch.remoteTip) ||
+            batch.ahead !== 0 || !isSodaEndpointId(batch.pushEndpointId)) {
+          return published;
+        }
+        rows = batch.files;
+      } else {
+        const preview = await this.previewPush(cwd, binding);
+        if (!preview.remoteTip || preview.ahead !== 0) {
+          return published;
+        }
+        rows = await this.sd<SodaFileStatus[]>(["files", "-s", "-r", preview.remoteTip, ...pathArgs], cwd, normalized);
       }
-      const rows = await this.sd<SodaFileStatus[]>(
-        ["files", "-s", "-r", preview.remoteTip, "-b", `${binding.remote}/${binding.branch}`, "-f", "-", "-0"],
-        cwd,
-        paths.map(normalizeRepoPath),
-      );
       const byPath = new Map(rows.map((row) => [row.path, row]));
       const opened = collectOpenedKeys(status.files, this.platform);
       const deletions: string[] = [];
@@ -1038,24 +1102,33 @@ export class SodaBackend implements VcsBackend {
         return unverified;
       }
       const mode = await this.inspectionMode(cwd, status, binding);
-      if (mode === "guarded") {
-        const history = await this.sd<SodaOutgoingHistory>(
-          ["history", "-o", "-b", `${binding.remote}/${binding.branch}`, "-f", "-", "-0"],
-          cwd,
-          [...new Set(entries.map((entry) => normalizeRepoPath(entry.path)))],
-        );
-        if (history.fullHistory !== true || history.remote !== binding.remote ||
-            history.remoteBranch !== binding.branch || !history.pushEndpoint ||
-            !/^[0-9a-f]{40}$/i.test(history.head) ||
-            (history.base !== null && !/^[0-9a-f]{40}$/i.test(history.base))) {
+      if (mode === "guarded" || mode === "endpoint") {
+        const args = ["-b", `${binding.remote}/${binding.branch}`, "-f", "-", "-0"];
+        const paths = [...new Set(entries.map((entry) => normalizeRepoPath(entry.path)))];
+        const valid = (history: SodaOutgoingHistory) => history.fullHistory === true &&
+          history.remote === binding.remote && history.remoteBranch === binding.branch && Boolean(history.pushEndpoint) &&
+          /^[0-9a-f]{40}$/i.test(history.head) && (history.base === null || /^[0-9a-f]{40}$/i.test(history.base)) &&
+          (mode !== "endpoint" || isSodaEndpointId(history.pushEndpointId));
+        let history = await this.sd<SodaOutgoingHistory>(["history", "-o", ...args], cwd, paths);
+        if (!valid(history)) {
           return unverified;
         }
-        if (history.base !== null) {
+        if (history.base === null && mode === "endpoint") {
+          // Soda requires an absent destination for -n; use the first read to establish absence.
+          const reduced = await this.sd<SodaOutgoingHistory>(["history", "-o", "-n", ...args], cwd, paths);
+          if (!valid(reduced) || reduced.base !== null || reduced.head !== history.head ||
+              reduced.pushEndpointId !== history.pushEndpointId) {
+            return unverified;
+          }
+          history = reduced;
+        }
+        if (history.base !== null || mode === "endpoint") {
           const verifiedTarget: VerifiedPushTarget = {
             ...binding,
             destinationTipSha: history.base,
             verifiedHeadSha: history.head,
-            outgoingRangeArgs: [`${history.base}..${history.head}`],
+            ...(mode === "endpoint" ? { pushEndpointId: history.pushEndpointId } : {}),
+            outgoingRangeArgs: history.base === null ? [] : [`${history.base}..${history.head}`],
           };
           const unapprovedPaths = this.checkHistoryPaths(entries, history, true);
           return unapprovedPaths ? { unapprovedPaths, verifiedTarget } : unverified;

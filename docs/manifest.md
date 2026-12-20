@@ -279,13 +279,13 @@ The optional `vcs` field selects how rotunda commits and pushes changes. It trav
 | Value    | Behavior |
 |----------|----------|
 | `"git"` (default) | Stage the changed paths, commit, and push with git. Used when `vcs` is absent. |
-| `"soda"` | For [Soda](https://github.com/supermem613/soda)-managed repos. Soda 1.20 normally submits only the selected default-changelist paths and pushes the exact resulting commit in one call. Soda 1.19 submits and pushes separately. |
+| `"soda"` | For [Soda](https://github.com/supermem613/soda)-managed repos. Soda 1.22 pins the inspected push endpoint, tip, and source. It can submit selected default-changelist paths, including case-only moves, and push the resulting commit in one call. Soda 1.20 needs a separate worktree check for case-only moves. Soda 1.19 submits and pushes separately. |
 
 **Large path sets:** Rotunda passes literal paths over standard input, so Windows command-line limits do not split the submit. Older Soda versions use the `rotunda` changelist and split large path lists into `sd assign` batches.
 
 **Auto-detection:** `rotunda bind` runs a soda preflight against the target repo. If the repo is soda-managed, bind writes `"vcs": "soda"` into `rotunda.json` for you, so you normally never set this field by hand.
 
-**Recovery:** With Soda 1.20, Rotunda checks pending paths in one live outgoing history query, including both ends of a rename. It checks files and deletions in a batch against the previewed push tip, even when the fetch URL differs. A push-only retry pins the local HEAD and destination tip from that retry's history check. Rotunda still uses Git range checks for new remote branches to exclude history already published on other branches. Case-only moves still get a worktree check between submit and push.
+**Recovery:** With Soda 1.22, Rotunda checks files and deletions in one batch request against the live push endpoint, even when the fetch URL differs. Outgoing history includes both ends of a rename. For a new branch, Soda excludes history already published on other branches. A push-only retry pins the endpoint, local HEAD, and destination tip from that retry's history check. On older Soda versions, Rotunda keeps the separate checks where needed.
 
 **Reads:** Status and diff use Git. Pull uses the selected backend (`sd pull` for Soda).
 
