@@ -54,6 +54,7 @@ export async function updateCommand(deps: UpdateDeps = {}): Promise<void> {
         const detail = sodaErr instanceof Error ? sodaErr.message : String(sodaErr);
         throw new Error(
           `Pull was blocked by soda interlock hooks, and sd pull failed. Put sd on PATH and rerun rotunda update. ${detail}`,
+          { cause: sodaErr },
         );
       }
     }
